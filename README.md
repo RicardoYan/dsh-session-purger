@@ -6,11 +6,11 @@ DSH 自带的只有归档，会话和子代理记录都还留在磁盘上。
 
 ## 安装
 
-```sh
-dsh plugin --profile desktop add github:RicardoYan/dsh-session-purger#v0.3.4
-```
+适用于 **DSH `0.3.0-rc.1`、默认本机 `.jsonl.zstd` 会话库**（Desktop 或 Web 端均可）。用 DSH 插件页正常启停，不替换宿主的会话服务。
 
-Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重启 DSH。
+```sh
+dsh plugin --profile desktop add github:RicardoYan/dsh-session-purger#v0.4.0
+```
 
 卸载：`dsh plugin --profile desktop remove dsh-session-purger`
 
@@ -18,16 +18,15 @@ Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重�
 
 会话行 `⋯` → **删除会话**。第一次点击会显示要连带删除几个子代理会话，再点一次才执行。
 
-点「永久删除」后弹窗立刻关闭，删除在后台进行；连续删多个会话时是一个接一个执行，不会互相打断。只有出错或有文件被占用时才会再弹一条提示。
+点「永久删除」后弹窗关闭。宿主先归档并停止会话活动，再从子代理往上删除；被占用的目标保留在待删列表，下次启动时重试。仍待删时不会提示已全部删除。
 
-- 会清理：会话日志、投影缓存、工作区记录、spill 文件、浏览器里的界面状态
-- 不会删：分叉（fork）出的会话、工作区文件夹里的项目文件
-- 文件被占用时，下次启动 DSH 自动清掉
+- 会清理：会话与子代理自己的 JSONL 日志（包括旧代际）、投影缓存、工作区成员关系、置顶和归档标记。
+- 不会删：普通 fork、独立侧边对话、项目文件、共享附件和可能被 fork 引用的 spill 文件。
+- 会话树核对失败则不删；写入者没退出的目标不会强删。补删也会核对已记录的会话身份，不擅自删除新出现的会话。
 
 ## 注意
 
-- 删除不可撤销
-- 依赖 DSH 的存储布局，适用于 `@deepseek-ai/dsh` `>=0.2.2-rc.5 <0.3.0-0`
+- 删掉的日志不能恢复。旧版仅按 ID 保存的待删项不会自动重放；本版写入的待删项带会话身份。
 
 ## 开发
 
@@ -35,9 +34,9 @@ Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重�
 
 ```sh
 npm install
-npm run build      # src/index.ts → lib/index.js，src/client.ts → lib/client.js
+npm run build
 npm run typecheck  # 两个 tsconfig 各查一半
-npm test           # build + selftest
+npm test           # 先设 DSH_PACKAGES（解包的官方 node_modules）及 DSH_PNPM（自带 pnpm.mjs）
 ```
 
 `devDependencies` 里固定的官方包版本用于类型检查，DSH 升级后要跟着改，否则类型会对不上实际运行的版本。

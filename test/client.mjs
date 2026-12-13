@@ -236,14 +236,41 @@ check('dismissing clears the Toast', render(toastSlot.component, toastProps) ===
 answer = async (body) =>
   body.dryRun === true
     ? { status: 200, data: { ok: true, dryRun: true, subagents: 3 } }
-    : { status: 200, data: { ok: true, removed: [body.sessionId], leftover: [body.sessionId] } }
+    // A leftover target was NOT removed: the Host reports it in `leftover` only.
+    : { status: 200, data: { ok: true, removed: [], leftover: [body.sessionId] } }
+localStorage.setItem('dsh.conversation.D', '{"draft":"kept"}')
 menu.resolve({ sessionId: 'D' })[0].run()
 tree = render(dialogSlot.component, dialogProps)
 find(tree, 'Button', 'Delete permanently').props.onClick()
 await new Promise((resolve) => setTimeout(resolve, 0))
 const leftover = render(toastSlot.component, toastProps)
-check('a purge that left files behind raises a Toast', leftover !== null && leftover.props.text.startsWith('Deleted.'))
+check('a purge that left files behind reports pending, not success', leftover !== null && leftover.props.text === t('dialog.leftover')
+  && leftover.props.text.includes('pending deletion'))
 check('the Toast holds long enough to read', leftover.props.holdMs === 6000)
+check('a leftover target keeps its per-session browser state', localStorage.getItem('dsh.conversation.D') !== null)
+
+// --- per-session browser state ------------------------------------------------
+// The purge clears exactly the two keys DSH files under a session id, and only
+// for ids the Host confirmed removed.
+
+localStorage.setItem('dsh.conversation.H', '{"draft":"half-typed"}')
+localStorage.setItem('dsh.composer-draft-attachments-unloaded.H', '1')
+// A draft of ANOTHER session that happens to quote this id must survive.
+localStorage.setItem('dsh.conversation.other', '{"draft":"look at H please"}')
+// A key that is not a per-session one must survive whatever it contains.
+localStorage.setItem('notes', 'H')
+answer = async (body) =>
+  body.dryRun === true
+    ? { status: 200, data: { ok: true, dryRun: true, subagents: 0 } }
+    : { status: 200, data: { ok: true, removed: [body.sessionId], leftover: [] } }
+menu.resolve({ sessionId: 'H' })[0].run()
+tree = render(dialogSlot.component, dialogProps)
+find(tree, 'Button', 'Delete permanently').props.onClick()
+await new Promise((resolve) => setTimeout(resolve, 0))
+check('the removed session loses its own draft', localStorage.getItem('dsh.conversation.H') === null)
+check('the removed session loses its unload mark', localStorage.getItem('dsh.composer-draft-attachments-unloaded.H') === null)
+check('another session quoting the id keeps its draft', localStorage.getItem('dsh.conversation.other') === '{"draft":"look at H please"}')
+check('a non-session key is never inspected', localStorage.getItem('notes') === 'H')
 
 // --- the subagent count reaches the dialog -----------------------------------
 

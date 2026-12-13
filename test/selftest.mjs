@@ -1,122 +1,255 @@
-// Offline self-test: a fake Host context over real temporary directories.
-// Never reads or writes the real ~/.dsh.
-import { mkdtemp, mkdir, writeFile, readdir, rm } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { EventEmitter } from "node:events";
+// Stock DSH Host, installed bundle entries, real loopback HTTP, no real profile.
+import assert from 'node:assert/strict'
+import fs, { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { createRequire, registerHooks, syncBuiltinESMExports } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, sep } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { pathToFileURL, fileURLToPath } from 'node:url'
 
-const home = await mkdtemp(join(tmpdir(), "dsh-session-purger-test-"));
-process.env.DSH_HOME = home;
-const plugin = await import("../lib/index.js");
-const { purgeSessionTree, subagentDescendants, apply, ENDPOINT, REQUEST_HEADER } = plugin;
-
-let passed = 0;
-let failed = 0;
-const check = (label, condition) => {
-  condition ? passed++ : failed++;
-  console.log(`${condition ? "PASS" : "FAIL"}  ${label}`);
-};
-
-const sessionsRoot = join(home, "sessions");
-const cacheDir = join(home, "storages", "session_projcache", "sessions");
-await mkdir(cacheDir, { recursive: true });
-const PROJECT = "--C-work-demo--";
-
-async function seed(header, project = PROJECT) {
-  const dir = join(sessionsRoot, project, header.id);
-  await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, "session.v4.jsonl.zstd"), "x");
-  await writeFile(join(cacheDir, `${header.id}.json`), "{}");
+const packages = process.env.DSH_PACKAGES, pnpm = process.env.DSH_PNPM
+assert(packages && isAbsolute(packages) && pnpm && isAbsolute(pnpm), 'set DSH_PACKAGES and DSH_PNPM before npm test')
+const base = await realpath(tmpdir())
+const prefix = join(base, 'purger-local-host-fixture-')
+const home = await mkdtemp(prefix)
+const work = join(home, 'project'), temp = join(home, 'temp')
+const name = 'dsh-session-purger', profile = 'purge-fixture'
+const profileDir = join(home, 'profiles', profile)
+const pkg = join(profileDir, 'node_modules', name)
+const rootDir = dirname(dirname(fileURLToPath(import.meta.url)))
+const anchor = pathToFileURL(join(packages, '__anchor__.js'))
+const loader = createRequire(anchor)
+const load = specifier => import(pathToFileURL(loader.resolve(specifier)).href)
+const patch = join(home, 'smoke.patch.yml')
+const leftovers = join(home, name, 'leftovers.json')
+const readQueue = async () => {
+  try { return JSON.parse(await readFile(leftovers, 'utf8')).map(row => typeof row === 'string' ? row : row.id) }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error }
 }
-
-function fakeHost(headers, record) {
-  return {
-    sessionPersistence: { root: sessionsRoot, list: async () => headers.map((header) => ({ header })) },
-    sessions: { list: () => [], store: { get: () => undefined } },
-    workspaceRegistry: {
-      pinnedSessionIds: [],
-      archiveSession: async (id) => void record.archived.add(id),
-      unarchiveSession: async (id) => void record.archived.delete(id),
-      unpinSession: async () => {},
-      resolveByPath: async () => ({ detachSession: async (id) => void record.detached.push(id) })
-    },
-    parallel: async (_event, { sessionId }) => void record.stopped.push(sessionId),
-    get: () => undefined,
-    logger: { warn() {}, info() {}, error() {} }
-  };
+const waitFor = async (predicate, message) => {
+  for (let i = 0; i < 200; i++) {
+    if (await predicate()) return
+    await sleep(50)
+  }
+  assert.fail(message)
 }
-const freshRecord = () => ({ archived: new Set(), detached: [], stopped: [] });
+let ctx, hooks
+try {
+  await Promise.all([mkdir(work), mkdir(temp), mkdir(join(pkg, 'lib'), { recursive: true })])
+  process.chdir(work)
+  Object.assign(process.env, {
+    DSH_HOME: home, DSH_AGENTS_HOME: join(home, 'agents'), DSH_NO_UPDATE_CHECK: '1', DSH_TELEMETRY_DISABLED: '1',
+    // Even the old spill lookup must see only this fixture's temporary files.
+    TMPDIR: temp, TMP: temp, TEMP: temp,
+  })
+  delete process.env.DSH_PROFILE
+  delete process.env.DSH_PROFILE_DIR
+  const homeUrl = pathToFileURL(home).href + '/'
+  hooks = registerHooks({ resolve(specifier, context, next) {
+    if (specifier.startsWith('@deepseek-ai/') && context.parentURL?.startsWith(homeUrl)) {
+      return next(specifier, { ...context, parentURL: anchor.href })
+    }
+    return next(specifier, context)
+  } })
+  const { runProfile } = await load('@deepseek-ai/dsh/profile-boot')
+  const { createLaunchEnvironmentSnapshot } = await load('@deepseek-ai/dsh-launch-environment')
+  const { LlmAdapter, createUserMessage } = await load('@deepseek-ai/dsh-llm')
+  for (const file of ['package.json', 'cordis.patch.yml', 'lib/index.js', 'lib/client.js', 'lib/inventory.js']) {
+    await writeFile(join(pkg, file), await readFile(join(rootDir, file)))
+  }
+  const { version } = JSON.parse(await readFile(join(pkg, 'package.json'), 'utf8'))
+  await writeFile(join(profileDir, 'package.json'), JSON.stringify({ name: 'dsh-profile-purge-fixture', private: true,
+    dependencies: { [name]: version }, dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } } }))
+  await writeFile(patch, '- id: web-runtime\n  config: { printUrl: false, openBrowser: false }\n')
 
-// --- lineage ---------------------------------------------------------------
-// A → s1 → s1a, A → s2 are subagents. F forks A and s1f forks s1: both are
-// independent conversations. B is unrelated.
-const headers = [
-  { id: "A", cwd: "C:\\work\\demo" },
-  { id: "s1", cwd: "C:\\work\\demo", parentSession: "A", origin: "subagent" },
-  { id: "s1a", cwd: "C:\\work\\demo", parentSession: "s1", origin: "subagent" },
-  { id: "s2", cwd: "C:\\work\\demo", parentSession: "A", origin: "subagent" },
-  { id: "F", cwd: "C:\\work\\demo", parentSession: "A", isSeeded: true },
-  { id: "s1f", cwd: "C:\\work\\demo", parentSession: "s1", isSeeded: true },
-  { id: "B", cwd: "C:\\work\\demo" }
-];
-for (const header of headers) await seed(header);
+  let url, cookie
+  const start = async () => {
+    ;({ ctx } = await runProfile({ environment: createLaunchEnvironmentSnapshot([]), profile, patchFiles: [patch],
+      args: ['--no-open', '--host', '127.0.0.1', '--port', '0'], packageManager: { command: process.execPath, args: [pnpm], env: {} } }))
+    assert.equal(await realpath(ctx.profileContext.home), home)
+    assert.equal(await realpath(ctx.profileContext.dir), profileDir)
+    const advertised = ctx.webApp.getAdvertisedUrl(), entries = []
+    url = new URL('/api/dsh-session-purger/purge', advertised)
+    assert.equal(url.hostname, '127.0.0.1')
+    ctx.emit(ctx.webServer, 'webserver/entry-url', advertised, entries)
+    const entry = entries.find(item => item.open)
+    assert(entry)
+    const login = await fetch(entry.url, { redirect: 'manual', signal: AbortSignal.timeout(10000) })
+    assert.equal(login.status, 303)
+    cookie = login.headers.getSetCookie()[0]?.split(';')[0]
+    assert(cookie)
+  }
+  const post = (body, extra = {}) => fetch(url, { method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(30000),
+    headers: { 'content-type': 'application/json', 'x-dsh-session-purger': '1', cookie, ...extra } })
+  const json = async (body, status = 200) => {
+    const response = await post(body), text = await response.text()
+    assert.equal(response.status, status, text)
+    return JSON.parse(text)
+  }
+  await start()
+  const original = Symbol.for('cordis.original')
+  const services = new Map(['agents', 'sessions', 'sessionPersistence', 'sessionProjectionCache', 'workspaceRegistry'].map(key => {
+    const value = ctx.get(key)
+    assert(value, key)
+    return [key, value[original] ?? value]
+  }))
+  const toggle = async enabled => {
+    const result = await ctx.pluginManager.setBundleEnabled(name, enabled)
+    assert.equal(result.application, 'applied', JSON.stringify(result))
+    assert.equal(result.enabled, enabled)
+    const [bundle] = await ctx.pluginManager.listBundles({ names: [name] })
+    assert.equal(bundle.enabled, enabled)
+    assert.deepEqual(bundle.rows.map(row => [row.rowId, row.moduleName, Boolean(row.entryId)]), [[name, name, enabled]])
+    assert.deepEqual(bundle.overrides, [])
+    assert.equal(ctx.clientModules.graph().entries.some(row => row.id === name), enabled)
+    for (const [key, value] of services) assert.equal(ctx.get(key)[original] ?? ctx.get(key), value, key)
+  }
 
-const order = subagentDescendants(headers, "A");
-check("tree holds exactly the subagents", JSON.stringify([...order].sort()) === '["s1","s1a","s2"]');
-check("children precede their parent", order.indexOf("s1a") < order.indexOf("s1"));
-check("a lone conversation has no tree", subagentDescendants(headers, "B").length === 0);
+  const running = new Set()
+  class LocalDelay extends LlmAdapter {
+    async *stream({ signal, sessionId, purpose }) {
+      if (purpose === undefined) running.add(sessionId)
+      try {
+        await sleep(60000, undefined, { signal })
+        throw Error('fixture turn should have been cancelled')
+      } finally { if (purpose === undefined) running.delete(sessionId) }
+    }
+  }
+  ctx.llm.registerAdapter(['purge-fixture'], new LocalDelay())
+  const boot = (sessionId, meta = {}) => ctx.agents.create({ sessionId, meta: { cwd: work, ...meta },
+    agentOptions: { provider: 'purge-fixture', model: 'stub' } })
+  const rootId = 'fixture-root', childId = 'fixture-child', deepId = 'fixture-grandchild', faultId = 'fixture-blocked'
+  const tree = [deepId, childId, rootId], retained = ['fixture-fork', 'fixture-side', 'fixture-other']
+  const root = (await boot(rootId)).agent
+  const survivors = [await boot(retained[0], { parentSession: rootId }),
+    await boot(retained[1], { parentSession: rootId, origin: 'side' }), await boot(retained[2])]
+  const content = [{ type: 'text', text: 'isolated fixture' }]
+  root.send(createUserMessage({ content, source: { kind: 'user' } }), 'next-turn', true)
+  const spawn = (parent, childId) => ctx.subagents.startActivation({ parent, childId, provider: 'spawn',
+    cwd: work, label: 'isolated child', signal: AbortSignal.timeout(10000), delivery: 'caller', prompt: content })
+  await spawn(root, childId)
+  await spawn(ctx.agents.get(childId), deepId)
+  await waitFor(() => tree.every(id => running.has(id)), 'the root and both descendants must reach the local model')
 
-// --- purge -------------------------------------------------------------------
-const record = freshRecord();
-const host = fakeHost(headers, record);
+  const absentRoute = async () => {
+    const response = await post({ sessionId: rootId, dryRun: true })
+    assert.equal(response.status, 404, await response.text())
+  }
+  await absentRoute()
+  await toggle(true)
+  const preview = async (sessionId, subagents) => {
+    const result = await json({ sessionId, dryRun: true })
+    assert.deepEqual([result.ok, result.dryRun, result.subagents], [true, true, subagents])
+  }
+  await preview(rootId, 2)
+  await toggle(false)
+  await absentRoute()
+  await toggle(true)
+  await preview(rootId, 2)
+  assert.equal(ctx.agents.get(rootId), root)
+  assert(tree.every(id => running.has(id)))
+  const forbidden = await post({ sessionId: rootId, dryRun: true }, { cookie: '' })
+  assert([401, 403].includes(forbidden.status), await forbidden.text())
+  assert.equal((await json({ sessionId: 'fixture-missing', dryRun: true }, 409)).ok, false)
 
-const dry = await purgeSessionTree(host, "A", { dryRun: true });
-check("dry run reports 3 subagents", dry.ok && dry.subagents === 3);
-check("dry run removes nothing", existsSync(join(sessionsRoot, PROJECT, "s1a")));
+  const fault = await boot(faultId)
+  await ctx.sessionPersistence.flush()
+  await fault.dispose()
+  const logs = new Map()
+  for (const id of [...tree, ...retained, faultId]) {
+    const snapshot = await ctx.sessionPersistence.stat(id)
+    assert.equal(snapshot?.location?.kind, 'jsonl', id)
+    const path = snapshot.location.path
+    assert.equal(await realpath(path), path)
+    assert(path.startsWith(join(home, 'sessions') + sep), path)
+    logs.set(id, path)
+  }
+  const workspace = await ctx.workspaceRegistry.resolveByPath(work) ?? await ctx.workspaceRegistry.create(work)
+  for (const id of [retained[0], rootId, retained[1], faultId, retained[2]]) await workspace.attachSession(id)
+  const members = [...workspace.sessionIds]
+  // Recreate a saved but filtered account entry. Purger must preserve its
+  // position in the durable list even though the stock view does not show it.
+  const filteredId = 'fixture-filtered-member'
+  const filteredCwd = join(home, 'other-project'); await mkdir(filteredCwd)
+  const filtered = await boot(filteredId, { cwd: filteredCwd })
+  await ctx.sessionPersistence.flush(); await filtered.dispose()
+  const filteredPath = (await ctx.sessionPersistence.stat(filteredId)).location.path
+  const filteredBytes = await readFile(filteredPath)
+  const workspaces = ctx.storageDomain.get('workspace').table('workspaces')
+  const durableMembers = [...members.slice(0, 1), filteredId, ...members.slice(1)]
+  await workspaces.update(workspace.id, row => ({ ...row, sessionIds: durableMembers }))
+  await ctx.workspaceRegistry.pinSession(rootId)
+  await ctx.workspaceRegistry.pinSession(retained[0])
+  const before = new Map()
+  for (const id of retained) before.set(id, await readFile(logs.get(id)))
+  const verifyRetained = async () => {
+    for (const id of retained) {
+      assert.equal((await ctx.sessionPersistence.stat(id))?.location?.path, logs.get(id), id)
+      assert.deepEqual(await readFile(logs.get(id)), before.get(id), id)
+    }
+  }
+  const projectFile = join(work, 'keep.txt')
+  await writeFile(projectFile, 'unrelated')
+  await preview(rootId, 2)
+  for (const id of tree) assert((await lstat(logs.get(id))).isFile(), id)
+  assert.deepEqual(await json({ sessionId: rootId }), { ok: true, removed: tree, leftover: [], subagents: 2 })
+  assert(tree.every(id => !running.has(id)))
+  for (const id of tree) {
+    assert.equal(ctx.agents.get(id), undefined, id)
+    assert.equal(ctx.sessions.get(id), undefined, id)
+    assert.equal(await ctx.sessionPersistence.stat(id), undefined, id)
+    await assert.rejects(lstat(logs.get(id)), { code: 'ENOENT' })
+  }
+  for (const { agent } of survivors) assert.equal(ctx.agents.get(agent.id), agent)
+  assert.deepEqual(workspace.sessionIds, members.filter(id => id !== rootId))
+  assert.deepEqual(workspaces.get(workspace.id).sessionIds, durableMembers.filter(id => id !== rootId))
+  assert.deepEqual(await readFile(filteredPath), filteredBytes)
+  assert.deepEqual(ctx.workspaceRegistry.pinnedSessionIds, [retained[0]])
+  await verifyRetained()
 
-const result = await purgeSessionTree(host, "A", { settleMs: 0 });
-const remaining = (await readdir(join(sessionsRoot, PROJECT))).sort();
-check("purge succeeds without leftovers", result.ok && result.leftover.length === 0);
-check("whole tree removed from disk", !["A", "s1", "s1a", "s2"].some((id) => remaining.includes(id)));
-check("forks and unrelated sessions untouched", JSON.stringify(remaining) === '["B","F","s1f"]');
-check("tree caches removed", !["A", "s1", "s1a", "s2"].some((id) => existsSync(join(cacheDir, `${id}.json`))));
-check("other caches kept", ["B", "F", "s1f"].every((id) => existsSync(join(cacheDir, `${id}.json`))));
-check("workspace accounting detached", ["A", "s1", "s1a", "s2"].every((id) => record.detached.includes(id)));
-check("subagents stopped first", ["s1", "s1a", "s2"].every((id) => record.stopped.includes(id)));
-check("root not left archived", !record.archived.has("A"));
+  // A real confirmation hits an injected sharing violation at one verified log,
+  // leaving the retry record on disk until the next Host boot.
+  await preview(faultId, 0)
+  const blockedPath = logs.get(faultId), originalUnlink = fs.unlink
+  let violations = 0
+  fs.unlink = async (path, ...args) => {
+    if (path === blockedPath) {
+      violations++
+      throw Object.assign(Error('injected Windows sharing violation'), { code: 'EPERM' })
+    }
+    return originalUnlink(path, ...args)
+  }
+  syncBuiltinESMExports()
+  try {
+    assert.deepEqual(await json({ sessionId: faultId }), { ok: true, removed: [], leftover: [faultId], subagents: 0 })
+    assert(violations > 0, 'the real purge must attempt to unlink the blocked log')
+    assert.deepEqual(await readQueue(), [faultId])
+    assert((await lstat(blockedPath)).isFile())
+    await ctx.fiber.dispose()
+    ctx = undefined
+    assert.deepEqual(await readQueue(), [faultId])
+  } finally { fs.unlink = originalUnlink; syncBuiltinESMExports() }
 
-check("unknown id refused", (await purgeSessionTree(host, "nope")).reason === "not-found");
-check("traversal id refused", (await purgeSessionTree(host, "../x")).reason === "invalid-id");
-
-await seed({ id: "C" }, "--elsewhere--");
-const moved = await purgeSessionTree(fakeHost([{ id: "C", cwd: "Z:\\gone" }], freshRecord()), "C", { settleMs: 0 });
-check("log found outside the cwd's project dir", moved.ok && !existsSync(join(sessionsRoot, "--elsewhere--", "C")));
-
-// --- endpoint guard ------------------------------------------------------------
-let handler;
-apply({ ...fakeHost([], freshRecord()), webServer: { register: (route) => ((handler = route.handler), () => {}) }, effect() {} });
-check("endpoint registered", typeof handler === "function");
-
-async function call({ method = "POST", peer = "127.0.0.1", headers: extra = {}, body = "{}" } = {}) {
-  const req = new EventEmitter();
-  req.method = method;
-  req.socket = { remoteAddress: peer };
-  req.headers = { "content-type": "application/json", [REQUEST_HEADER]: "1", ...extra };
-  const res = { statusCode: 0, setHeader() {}, end(text) { this.body = text; } };
-  const handled = handler(req, res);
-  queueMicrotask(() => { req.emit("data", Buffer.from(body)); req.emit("end"); });
-  await handled;
-  return res.statusCode;
+  await start()
+  await waitFor(async () => (await readQueue()).length === 0, 'next boot must retry and clear the queue')
+  await assert.rejects(lstat(blockedPath), { code: 'ENOENT' })
+  assert.deepEqual((await ctx.sessionPersistence.list()).map(row => row.header.id).sort(), [...retained, filteredId].sort())
+  assert.deepEqual(ctx.workspaceRegistry.get(workspace.id).sessionIds, members.filter(id => id !== rootId && id !== faultId))
+  assert.deepEqual(ctx.storageDomain.get('workspace').table('workspaces').get(workspace.id).sessionIds,
+    durableMembers.filter(id => id !== rootId && id !== faultId))
+  assert.deepEqual(await readFile(filteredPath), filteredBytes)
+  assert.deepEqual(ctx.workspaceRegistry.pinnedSessionIds, [retained[0]])
+  await verifyRetained()
+  assert.equal(await readFile(projectFile, 'utf8'), 'unrelated')
+  console.log(`PASS: stock DSH hot attach/detach, authenticated v${version} purge of a live tree, and next-boot retry without collateral removal.`)
+} finally {
+  try { await ctx?.fiber.dispose() }
+  finally {
+    hooks?.deregister()
+    process.chdir(base)
+    assert.equal(await realpath(home), home)
+    assert.equal(dirname(home), base)
+    assert(home.startsWith(prefix))
+    await rm(home, { recursive: true, force: true })
+  }
 }
-check("GET rejected", (await call({ method: "GET" })) === 405);
-check("remote peer rejected", (await call({ peer: "10.0.0.5" })) === 403);
-check("missing header rejected", (await call({ headers: { [REQUEST_HEADER]: undefined } })) === 403);
-check("cross-site rejected", (await call({ headers: { "sec-fetch-site": "cross-site" } })) === 403);
-check("form post rejected", (await call({ headers: { "content-type": "text/plain" } })) === 403);
-check("trusted call reaches handler", (await call({ body: '{"sessionId":"nope"}' })) === 409);
-check("endpoint path namespaced", ENDPOINT === "/api/dsh-session-purger/purge");
-
-await rm(home, { recursive: true, force: true });
-console.log(`\n${passed} passed, ${failed} failed`);
-process.exit(failed === 0 ? 0 : 1);

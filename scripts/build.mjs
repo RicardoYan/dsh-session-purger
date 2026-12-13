@@ -1,4 +1,4 @@
-// Builds the two published bundles from the TypeScript sources.
+// Builds the Host entries and classic browser bundle from TypeScript.
 //
 //   src/index.ts  → lib/index.js   ESM, loaded by the Host through Node
 //   src/client.ts → lib/client.js  classic script registering window.__ModuleLoader__
@@ -72,8 +72,10 @@ function asClassicScript(code) {
 await rm(OUT, { recursive: true, force: true })
 await mkdir(OUT, { recursive: true })
 const built = []
-await writeFile(join(OUT, 'index.js'), await emit('index.ts', HOST), 'utf8')
-built.push('lib/index.js')
+for (const entry of ['index', 'inventory']) {
+  await writeFile(join(OUT, `${entry}.js`), await emit(`${entry}.ts`, HOST), 'utf8')
+  built.push(`lib/${entry}.js`)
+}
 // A package without a browser half (no `dsh.client` declaration) ships only
 // the Host bundle; only compile the client entry when its source exists.
 if (existsSync(join(ROOT, 'src', 'client.ts'))) {

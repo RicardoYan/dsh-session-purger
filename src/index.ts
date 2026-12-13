@@ -1,424 +1,388 @@
-/**
- * dsh-session-purger — Host half.
- *
- * Exposes one loopback HTTP endpoint that permanently removes a conversation
- * together with every subagent conversation it spawned, at any depth.
- *
- * Lineage: a session belongs to the tree when its header says
- * `origin: "subagent"` and its `parentSession` is already in the tree — the
- * same rule DSH's archive gate follows. Forks also carry `parentSession` but
- * no `origin`; they are independent conversations and are never removed.
- *
- * Removal of one session:
- *   detach live entry → workspace accounting → log directory (searched in
- *   every project directory) → projection cache → spill directory → pin.
- * The live entry is detached before the cache is removed because detaching
- * checkpoints that cache one last time.
- *
- * Anything a still-running writer keeps open is recorded in a leftovers file
- * and removed on the next start, when no session is live.
- */
-import { createHash } from 'node:crypto'
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+/** Original archive → stop → delete flow, using the stock 0.3.0-rc.1 services. */
+import { randomBytes } from 'node:crypto'
+import { lstat, mkdir, readFile, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-app-boot'
+import type {} from '@deepseek-ai/dsh-client-connection'
+import type { Session, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
-import type {} from '@deepseek-ai/dsh-workspace'
-import type {} from '@deepseek-ai/dsh-host-webserver'
+import type {} from '@deepseek-ai/dsh-session-store'
+import type {} from '@deepseek-ai/dsh-storage-domain'
+import type {} from '@deepseek-ai/dsh-subagent'
+import type { Workspace, WorkspaceRecord } from '@deepseek-ai/dsh-workspace'
+import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
+import { assertInventoryLocation, inventory, isSessionHeader, verifyInventoryFile, type InventoryEntry } from './inventory.js'
 
 export const name = 'dsh-session-purger'
-export const inject = ['webServer', 'workspaceRegistry', 'sessionPersistence', 'sessions']
-
+export const inject = ['connection', 'profileContext', 'agents', 'sessions', 'subagents', 'sessionPersistence', 'storageDomain', 'workspaceRegistry']
 export const ENDPOINT = '/api/dsh-session-purger/purge'
 export const REQUEST_HEADER = 'x-dsh-session-purger'
+const original = Symbol.for('cordis.original')
+const effect = Symbol.for('cordis.effect')
+const raw = <T extends object>(value: T): T => (value as T & { [original]?: T })[original] ?? value
+const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT'
+// Two different foldings: a filesystem path compares the way the host does
+// (Windows folds case, POSIX does not), while a Session id is an opaque brand
+// the host never folds. Using one rule for both would either merge two distinct
+// POSIX paths or let two case-variant ids collide.
+const foldsCase = process.platform === 'win32'
+const pathKey = (path: string) => foldsCase ? path.toLowerCase() : path
+const key = (id: string) => id
 
-const LOG = '[dsh-session-purger]'
-const SETTLE_MS = 1200
-const ATTEMPTS = 4
-const ATTEMPT_GAP_MS = 800
-const MAX_BODY_BYTES = 16 * 1024
-
-/** The header fields lineage and cleanup read; the durable record is wider. */
-export interface SessionHeaderLike {
-  readonly id?: string
-  readonly cwd?: string
-  readonly parentSession?: string
-  readonly origin?: 'subagent'
+class Refusal extends Error {
+  constructor(readonly reason: string, message = reason) { super(message) }
 }
 
-export interface PurgeOptions {
-  /** Only report the tree size. */
-  dryRun?: boolean
-  /** Wait after stopping work before touching files. */
-  settleMs?: number
+type Release = () => void | Promise<void>
+type NativeWriter = { readonly closeCompletion?: Promise<void>; drainLive(): Promise<void>; flush(): Promise<void> }
+type Tracker = {
+  writers: Map<SessionId, NativeWriter | null>
+  registerCreated(header: SessionHeader, ...rest: unknown[]): unknown
+  claimWrite(id: SessionId): unknown
 }
+type Jsonl = { root: string; compression: 'zstd' | 'none'; tracker: Tracker; acquireWriteLease(header: SessionHeader): Promise<{ release(): Promise<void> }> }
+type Pending = { id: SessionId; header: SessionHeader }
+type QueueItem = Pending | string
 
-export type PurgeResult =
-  | { ok: true; dryRun: true; subagents: number }
-  | { ok: true; removed: string[]; leftover: string[]; subagents: number }
-  | { ok: false; reason: 'invalid-id' | 'not-found' }
-  | { ok: false; reason: 'list-failed'; message: string }
+const identity = (header: SessionHeader) => [header.id, header.createdAt, header.cwd, header.origin, header.parentSession]
+const same = (a: SessionHeader, b: SessionHeader) => JSON.stringify(identity(a)) === JSON.stringify(identity(b))
 
-const wait = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms))
-const message = (error: unknown): string => String((error as { message?: unknown } | undefined)?.message ?? error)
-
-// ---------------------------------------------------------------- paths ----
-
-/** `$DSH_HOME`, else `~/.dsh` (blank values count as unset). */
-function harnessHome(): string {
-  const raw = process.env.DSH_HOME?.trim()
-  if (!raw) return resolve(homedir(), '.dsh')
-  if (raw === '~') return homedir()
-  if (/^~[\\/]/.test(raw)) return resolve(homedir(), raw.slice(2))
-  return resolve(raw)
-}
-
-/** Directory-name encoding used by the session log and spill stores. */
-function pathSegment(value: string): string {
-  if (value === '.') return '~002E'
-  if (value === '..') return '~002E~002E'
-  return value.replace(
-    /[^A-Za-z0-9._-]/g,
-    (ch) => '~' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0'),
-  )
-}
-
-const isSessionId = (value: unknown): value is string =>
-  typeof value === 'string' && /^[A-Za-z0-9._-]{1,200}$/.test(value)
-
-/** The official APIs take a branded id; the lexical check above is the real gate. */
-const asSessionId = (value: string): SessionId => value as SessionId
-
-async function present(path: string): Promise<boolean> {
-  try {
-    await stat(path)
-    return true
-  } catch (error) {
-    return (error as { code?: string } | undefined)?.code !== 'ENOENT'
+/** One target tree, deepest first; forks and side chats are not children for deletion. */
+export function subagentDescendants(headers: Iterable<SessionHeader>, parent: SessionId): SessionId[] {
+  const byParent = new Map<SessionId, SessionId[]>()
+  for (const h of headers) if (h.origin === 'subagent' && h.parentSession !== undefined) {
+    const children = byParent.get(h.parentSession) ?? []
+    children.push(h.id)
+    byParent.set(h.parentSession, children)
   }
+  const stack = [parent], result: SessionId[] = [], seen = new Set<SessionId>()
+  for (let id = stack.pop(); id !== undefined; id = stack.pop()) {
+    if (seen.has(id)) throw new Refusal('invalid-tree')
+    seen.add(id)
+    result.push(id)
+    for (const child of byParent.get(id) ?? []) stack.push(child)
+  }
+  return result.reverse().slice(0, -1)
 }
 
-async function childNames(dir: string): Promise<string[]> {
-  try {
-    return await readdir(dir)
-  } catch {
-    return []
-  }
+async function nativeJsonl(ctx: Context): Promise<Jsonl> {
+  const store = raw(ctx.sessionPersistence) as unknown as Jsonl
+  const home = ctx.profileContext.home
+  // This port is limited to the native local JSONL backend: whatever the host
+  // exposes must be the shape this plugin knows how to take apart safely.
+  if (!isAbsolute(home) || !store.tracker || !(store.tracker.writers instanceof Map)
+    || typeof store.acquireWriteLease !== 'function' || typeof store.root !== 'string' || pathKey(store.root) !== pathKey(join(home, 'sessions'))
+    || !['zstd', 'none'].includes(store.compression) || pathKey(await realpath(home)) !== pathKey(home)) throw new Refusal('unsupported-storage')
+  return store
 }
 
-// -------------------------------------------------------------- lineage ----
-
-/** Headers from persistence, plus sessions that exist only in memory so far. */
-async function knownHeaders(ctx: Context): Promise<Map<string, SessionHeaderLike>> {
-  const headers = new Map<string, SessionHeaderLike>()
-  for (const snapshot of await ctx.sessionPersistence.list()) {
-    const header = snapshot?.header as SessionHeaderLike | undefined
-    if (header?.id) headers.set(header.id, header)
+async function headersOf(ctx: Context, files?: ReadonlyMap<string, InventoryEntry>) {
+  const headers = new Map<SessionId, SessionHeader>()
+  const remember = (header: SessionHeader) => {
+    const before = headers.get(header.id)
+    if (before && !same(before, header)) throw new Refusal('changed-tree')
+    headers.set(header.id, header)
   }
-  // `list?.()` and `session?.header`: the original tolerated both a store
-  // without `list` and an entry without a header. Keep that tolerance — the
-  // service is optional at runtime even though this package declares it.
-  const sessions = ctx.sessions as unknown as {
-    list?: () => ReadonlyArray<{ header?: SessionHeaderLike } | undefined>
+  for (const item of files?.values() ?? []) remember(item.header)
+  for (const row of await ctx.sessionPersistence.list()) {
+    if (files && row.location) {
+      const item = files.get(row.header.id)
+      if (!item || row.location.kind !== 'jsonl') throw new Refusal('changed-tree')
+      assertInventoryLocation(item, row.location.path)
+    }
+    remember(row.header)
   }
-  for (const session of sessions.list?.() ?? []) {
-    const header = session?.header
-    if (header?.id && !headers.has(header.id)) headers.set(header.id, header)
-  }
+  for (const session of ctx.sessions.list()) remember(session.header)
   return headers
 }
 
-/**
- * Subagent sessions below `rootId`, deepest first, so a child is always
- * removed before its parent. Fork edges are ignored.
- */
-export function subagentDescendants(headers: Iterable<SessionHeaderLike>, rootId: string): string[] {
-  const children = new Map<string, string[]>()
-  for (const header of headers) {
-    if (header?.origin !== 'subagent' || typeof header.parentSession !== 'string' || !header.id) continue
-    const siblings = children.get(header.parentSession)
-    if (siblings === undefined) children.set(header.parentSession, [header.id])
-    else siblings.push(header.id)
-  }
-  const ordered: string[] = []
-  const reached = new Set([rootId])
-  const walk = (parent: string): void => {
-    for (const child of children.get(parent) ?? []) {
-      if (reached.has(child)) continue
-      reached.add(child)
-      walk(child)
-      ordered.push(child)
+/** Temporarily gate only the IDs we are deleting, without replacing a Cordis service. */
+function withTargets(ctx: Context, store: Jsonl, ids: readonly SessionId[]): Release {
+  const selected = new Set(ids.map(key))
+  const blocked = (id: string) => selected.has(key(id))
+  const blockedHeader = (h: SessionHeader) => blocked(h.id) ||
+    (h.origin === 'subagent' && h.parentSession !== undefined && blocked(h.parentSession))
+  const releases: Release[] = []
+  function guard<A>(target: object, method: string, deny: (arg: A) => boolean) {
+    const instance = target as Record<string, unknown>
+    const fn = instance[method], previous = Object.getOwnPropertyDescriptor(target, method)
+    if (typeof fn !== 'function') throw new Refusal('unsupported-storage')
+    function guarded(this: unknown, arg: A, ...rest: unknown[]) {
+      if (deny(arg)) throw new Refusal('busy')
+      return Reflect.apply(fn as Function, this, [arg, ...rest])
     }
+    Object.defineProperty(target, method, { configurable: true, writable: true, value: guarded })
+    releases.push(() => {
+      if (instance[method] !== guarded) return
+      if (previous) Object.defineProperty(target, method, previous)
+      else Reflect.deleteProperty(target, method)
+    })
   }
-  walk(rootId)
-  return ordered
+  const release = () => { for (const undo of releases.reverse()) void undo() }
+  try {
+    guard(store.tracker, 'registerCreated', blockedHeader)
+    guard(store.tracker, 'claimWrite', blocked)
+    guard(raw(ctx.sessions), 'enter', (session: Session) => blockedHeader(session.header))
+    return release
+  } catch (error) { release(); throw error }
 }
 
-// -------------------------------------------------------------- removal ----
+type EffectMeta = { label: string; children?: EffectMeta[] }
+type NativeEffect = Release & { [effect]?: EffectMeta }
+type NativeFiber = { _disposables?: Iterable<NativeEffect> }
 
-function locations(ctx: Context, id: string): { sessionsRoot: string; cacheFile: string } {
-  const home = harnessHome()
-  // `?.root`: the service may not expose a root at all; the fallback then wins.
-  const configured = (ctx.sessionPersistence as { root?: unknown } | undefined)?.root
+/** 0.3.0-rc.1 does not return the owner handle from agents.get(). Use only the
+ * exact native lifecycle effect, identified by the Agent's own scope metadata. */
+function ownerEffect(ctx: Context, agent: Agent, writer: NativeWriter | undefined): NativeEffect | undefined {
+  const native = raw(agent) as Agent & { scope?: { rawDispose: NativeEffect }; session: Session & { data?: { handle?: NativeWriter } } }
+  const scope = native.scope?.rawDispose
+  const child = scope?.[effect]
+  const parent = native.ctx.fiber.parent.fiber as unknown as NativeFiber
+  if (!scope || !child || scope !== native.ctx.fiber.dispose || !parent._disposables) return undefined
+  if (writer !== undefined && native.session.data?.handle !== writer) return undefined
+  const matches = (fiber: NativeFiber, label: string) => [...fiber._disposables ?? []].filter(fn => fn[effect]?.label === label)
+  const exact = matches(parent, `agentLoop.scope(${agent.id})`).find(fn => fn[effect]?.children?.includes(child))
+  if (!exact) return undefined
+  const fibers = new Set<NativeFiber>()
+  const root = (ctx as unknown as Record<symbol, Context>)[Symbol.for('cordis.root')]
+  if (root) fibers.add(root.fiber as unknown as NativeFiber)
+  for (const runtime of ctx.registry.values()) for (const fiber of runtime.fibers) fibers.add(fiber as unknown as NativeFiber)
+  const owners = [...fibers].flatMap(fiber => matches(fiber, `agentLoop.lifecycle(${agent.id})`))
+  return owners.length === 1 ? owners[0] : undefined
+}
+
+async function stopRoot(ctx: Context, id: SessionId, store: Jsonl): Promise<void> {
+  const agent = ctx.agents.get(id)
+  const writer = store.tracker.writers.get(id)
+  if (!agent || writer === null) return
+  const owner = ownerEffect(ctx, agent, writer)
+  if (!owner) return // Unsupported/in-flight owner stays on the original retry path.
+  if (writer?.closeCompletion === undefined && writer !== undefined) { await writer.drainLive(); await writer.flush() }
+  await owner()
+}
+
+/** Stock detachSession would also prune unrelated filtered members. */
+async function removeMembership(ctx: Context, id: SessionId): Promise<void> {
+  const table = ctx.storageDomain.get('workspace')?.table('workspaces')
+  if (!table) throw new Refusal('unsupported-storage')
+  const unchanged = new Error('already detached')
+  for (const workspace of ctx.workspaceRegistry.list()) {
+    if (!(table.get(workspace.id) as WorkspaceRecord | undefined)?.sessionIds.includes(id)) continue
+    const entity = raw(workspace) as Workspace & { record: WorkspaceRecord }
+    if (!Object.getOwnPropertyDescriptor(entity, 'record')?.writable) throw new Refusal('unsupported-storage')
+    let written: WorkspaceRecord | undefined
+    const off = ctx.on('domain/changed', event => {
+      if (!written || event.domain !== 'workspace' || event.table !== 'workspaces'
+        || event.key !== workspace.id || event.operation !== 'put' || event.value !== written) return
+      entity.record = written
+      Object.assign(event, { value: { ...written, sessionIds: [...workspace.sessionIds] } })
+    }, { prepend: true })
+    try {
+      const next = await table.update(workspace.id, raw => {
+        const row = raw as WorkspaceRecord
+        if (!row.sessionIds.includes(id)) throw unchanged
+        return written = { ...row, sessionIds: row.sessionIds.filter(value => value !== id), updatedAt: new Date().toISOString() }
+      }) as WorkspaceRecord
+      if (entity.record !== next && table.get(workspace.id) === next) entity.record = next
+    } catch (error) { if (error !== unchanged) throw error }
+    finally { off() }
+  }
+}
+
+async function erase(ctx: Context, store: Jsonl, target: Pending, entry?: InventoryEntry): Promise<void> {
+  const { id, header } = target
+  if (ctx.agents.get(id) || ctx.sessions.get(id) || [...store.tracker.writers.keys()].some(candidate => key(candidate) === key(id))) {
+    throw new Refusal('busy')
+  }
+  const current = await ctx.sessionPersistence.stat(id)
+  if (current && !same(current.header, header)) throw new Refusal('changed-tree')
+  if (entry) {
+    if (!same(entry.header, header) || entry.unpublished) throw new Refusal('changed-tree')
+    if (!current?.location || current.location.kind !== 'jsonl') throw new Refusal('changed-tree')
+    assertInventoryLocation(entry, current.location.path)
+    const lease = await store.acquireWriteLease(header)
+    try {
+      for (const name of entry.files) await verifyInventoryFile(entry, name)
+      // Keep the primary header until the other generations are gone, so a
+      // partial removal preserves the identifiability of the next retry.
+      const primary = entry.files.find(name => join(entry.directory, name) === entry.location)
+      for (const name of entry.files) if (name !== primary) await unlink(await verifyInventoryFile(entry, name))
+      if (primary !== undefined) await unlink(await verifyInventoryFile(entry, primary))
+      await rmdir(entry.directory)
+    } finally { await lease.release() }
+  }
+  if (await ctx.sessionPersistence.stat(id)) throw new Refusal('busy')
+  const registry = ctx.workspaceRegistry
+  await removeMembership(ctx, id)
+  const known = raw(registry) as unknown as { headers?: Map<SessionId, SessionHeader>; sessionPaths?: Map<SessionId, string> }
+  known.headers?.delete(id)
+  known.sessionPaths?.delete(id)
+  await ctx.storageDomain.get('session_projcache')?.table('sessions').delete(id)
+  await registry.unpinSession(id)
+  await registry.unarchiveSession(id)
+}
+
+/** Same leftovers location, but retry only verifiable records created by this port.
+ * Preexisting bare IDs have no identity and are preserved, not replayed. */
+async function queue(ctx: Context) {
+  const folder = join(ctx.profileContext.home, name)
+  const file = join(folder, 'leftovers.json')
+  async function ordinaryFolder() {
+    const stat = await lstat(folder)
+    if (!stat.isDirectory() || stat.isSymbolicLink() || pathKey(await realpath(folder)) !== pathKey(folder)) throw new Refusal('unsupported-storage')
+  }
+  let items: QueueItem[] = []
+  try {
+    await ordinaryFolder()
+    const info = await lstat(file)
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > 4 * 1024 * 1024) throw new Refusal('unsupported-storage')
+    const value: unknown = JSON.parse(await readFile(file, 'utf8'))
+    if (!Array.isArray(value)) throw new Refusal('invalid-leftovers')
+    items = value.map((row: unknown): QueueItem => {
+      if (typeof row === 'string') return row
+      const candidate = row as Partial<Pending> | null
+      if (!candidate || !isSessionHeader(candidate.header) || candidate.id !== candidate.header.id) throw new Refusal('invalid-leftovers')
+      return { id: candidate.header.id, header: candidate.header }
+    })
+  } catch (error) { if (!missing(error)) throw error }
+  async function save(next: QueueItem[]) {
+    await mkdir(folder, { recursive: true })
+    await ordinaryFolder()
+    const temporary = join(folder, `leftovers-${randomBytes(8).toString('hex')}.tmp`)
+    await writeFile(temporary, JSON.stringify(next), { flag: 'wx', flush: true })
+    await rename(temporary, file)
+    items = next
+  }
+  const idOf = (row: QueueItem) => typeof row === 'string' ? row : row.id
   return {
-    sessionsRoot: typeof configured === 'string' && configured ? configured : join(home, 'sessions'),
-    cacheFile: join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`),
+    list: () => items.filter((x): x is Pending => typeof x !== 'string'),
+    remember: (rows: Pending[]) => save([...items.filter(row => !rows.some(item => item.id === idOf(row))), ...rows]),
+    forget: (id: SessionId) => save(items.filter(row => idOf(row) !== id)),
   }
 }
 
-/** A session's log directory may sit under any project directory. */
-async function logDirs(sessionsRoot: string, id: string): Promise<string[]> {
-  const segment = pathSegment(id)
-  const found: string[] = []
-  for (const project of await childNames(sessionsRoot)) {
-    const dir = join(sessionsRoot, project, segment)
-    if (await present(dir)) found.push(dir)
-  }
-  return found
-}
-
-/** Remove the log directories and projection cache, then confirm on disk. */
-async function removeStoredFiles(
-  ctx: Context,
-  id: string,
-): Promise<{ done: boolean; error?: string }> {
-  const { sessionsRoot, cacheFile } = locations(ctx, id)
-  let lastError: unknown
-  for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
-    const targets = [...(await logDirs(sessionsRoot, id)), cacheFile]
-    for (const target of targets) {
-      try {
-        await rm(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 })
-      } catch (error) {
-        lastError = error
-      }
-    }
-    const remaining = await logDirs(sessionsRoot, id)
-    if (await present(cacheFile)) remaining.push(cacheFile)
-    if (remaining.length === 0) return { done: true }
-    lastError ??= new Error(`still on disk: ${remaining.join(', ')}`)
-    if (attempt < ATTEMPTS) await wait(ATTEMPT_GAP_MS)
-  }
-  return { done: false, error: message(lastError) }
-}
-
-async function removeSpill(ctx: Context, id: string): Promise<void> {
-  const hashed = `session-${createHash('sha256').update(id).digest('hex').slice(0, 12)}`
-  const temp = tmpdir()
-  const roots = (await childNames(temp))
-    .filter((entry) => /^dsh-spill-[A-Za-z0-9]{6}$/.test(entry))
-    .map((entry) => join(temp, entry))
-  const configured = (ctx.get?.('spillStore') as { root?: unknown } | undefined)?.root
-  if (typeof configured === 'string') roots.push(configured)
-  for (const root of new Set(roots)) {
-    await rm(join(root, hashed), { recursive: true, force: true }).catch(() => {})
-  }
-}
-
-async function removeSession(
-  ctx: Context,
-  id: string,
-  header: SessionHeaderLike | undefined,
-): Promise<{ done: boolean; error?: string }> {
-  const registry = ctx.workspaceRegistry
-  try {
-    // SessionStore exposes no public eviction; its entry carries the detach
-    // capability that tears down publication and emits session/disposed.
-    type Detachable = { detach?: () => void }
-    const store = (ctx.sessions as unknown as { store?: { get(id: string): Detachable | undefined } }).store
-    store?.get(id)?.detach?.()
-  } catch (error) {
-    ctx.logger?.warn?.(`${LOG} detach ${id}: ${message(error)}`)
-  }
-  if (typeof header?.cwd === 'string') {
-    try {
-      await (await registry.resolveByPath(header.cwd))?.detachSession(asSessionId(id))
-    } catch (error) {
-      ctx.logger?.warn?.(`${LOG} workspace ${id}: ${message(error)}`)
-    }
-  }
-  try {
-    type Cache = { table?: { delete?: (id: string) => unknown } }
-    await (ctx.get?.('sessionProjectionCache') as Cache | undefined)?.table?.delete?.(id)
-  } catch {
-    /* the file removal below covers it */
-  }
-  const result = await removeStoredFiles(ctx, id)
-  await removeSpill(ctx, id)
-  const branded = asSessionId(id)
-  if (registry.pinnedSessionIds.includes(branded)) await registry.unpinSession(branded).catch(() => {})
-  return result
-}
-
-/**
- * Remove `rootId` and its whole subagent tree.
- */
-export async function purgeSessionTree(
-  ctx: Context,
-  rootId: unknown,
-  { dryRun = false, settleMs = SETTLE_MS }: PurgeOptions = {},
-): Promise<PurgeResult> {
-  if (!isSessionId(rootId)) return { ok: false, reason: 'invalid-id' }
-  let headers: Map<string, SessionHeaderLike>
-  try {
-    headers = await knownHeaders(ctx)
-  } catch (error) {
-    return { ok: false, reason: 'list-failed', message: message(error) }
-  }
-  if (!headers.has(rootId)) return { ok: false, reason: 'not-found' }
-
-  const descendants = subagentDescendants(headers.values(), rootId)
-  if (dryRun) return { ok: true, dryRun: true, subagents: descendants.length }
-
-  const registry = ctx.workspaceRegistry
-  // Archiving the root first stops its work, and DSH's pre-step gate follows
-  // subagent lineage, so nothing in the tree can wake while files go away.
-  await registry.archiveSession(asSessionId(rootId), { stopActivity: true }).catch((error: unknown) => {
-    ctx.logger?.warn?.(`${LOG} archive ${rootId}: ${message(error)}`)
-  })
-  for (const id of descendants) {
-    await ctx.parallel?.('workspace/session-stop', { sessionId: asSessionId(id) }).catch(() => {})
-  }
-  if (settleMs > 0) await wait(settleMs)
-
-  const removed: string[] = []
-  const leftover: string[] = []
-  for (const id of [...descendants, rootId]) {
-    const result = await removeSession(ctx, id, headers.get(id))
-    if (result.done) {
-      removed.push(id)
-      await leftovers.forget(id)
-    } else {
-      leftover.push(id)
-      await leftovers.remember(id)
-      ctx.logger?.warn?.(`${LOG} ${id} left for next start: ${result.error}`)
-    }
-  }
-  // While the root's files are still held it stays archived (hidden); the
-  // next-start cleanup clears that mark together with the files.
-  if (!leftover.includes(rootId)) await registry.unarchiveSession(asSessionId(rootId)).catch(() => {})
-  return { ok: true, removed, leftover, subagents: descendants.length }
-}
-
-// ------------------------------------------------------------ leftovers ----
-
-const leftovers = {
-  file: (): string => join(harnessHome(), 'dsh-session-purger', 'leftovers.json'),
-  async read(): Promise<string[]> {
-    try {
-      const value: unknown = JSON.parse(await readFile(this.file(), 'utf8'))
-      return Array.isArray(value) ? value.filter(isSessionId) : []
-    } catch {
-      return []
-    }
-  },
-  async write(ids: string[]): Promise<void> {
-    const file = this.file()
-    await mkdir(dirname(file), { recursive: true })
-    await writeFile(file, JSON.stringify(ids, null, 2) + '\n', 'utf8')
-  },
-  async remember(id: string): Promise<void> {
-    const ids = await this.read()
-    if (!ids.includes(id)) await this.write([...ids, id]).catch(() => {})
-  },
-  async forget(id: string): Promise<void> {
-    const ids = await this.read()
-    if (ids.includes(id)) await this.write(ids.filter((other) => other !== id)).catch(() => {})
-  },
-}
-
-/** On start no session is live, so whatever was held before can go now. */
-async function clearLeftovers(ctx: Context): Promise<void> {
-  for (const id of await leftovers.read()) {
-    const result = await removeStoredFiles(ctx, id)
-    if (!result.done) {
-      ctx.logger?.warn?.(`${LOG} ${id} still held: ${result.error}`)
-      continue
-    }
-    await ctx.workspaceRegistry.unarchiveSession(asSessionId(id)).catch(() => {})
-    await leftovers.forget(id)
-  }
-}
-
-// ------------------------------------------------------------- endpoint ----
-
-const LOOPBACK_PEERS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
-
-/** The request surface the guard reads; the real objects are wider. */
-interface GuardedRequest {
-  method?: string | undefined
-  headers: Record<string, string | string[] | undefined>
-  socket?: { remoteAddress?: string | undefined } | undefined
-}
-
-/**
- * Only same-machine callers that set our header. A cross-site page cannot add
- * a custom header without a CORS preflight, which this route never answers.
- */
-function trusted(req: GuardedRequest): boolean {
-  if (!LOOPBACK_PEERS.has(req.socket?.remoteAddress ?? '')) return false
-  if (req.headers['sec-fetch-site'] === 'cross-site') return false
-  if (req.headers[REQUEST_HEADER] !== '1') return false
-  return String(req.headers['content-type'] ?? '').startsWith('application/json')
-}
-
-function readJson(req: NodeJS.ReadableStream): Promise<unknown> {
-  return new Promise((done, fail) => {
-    const parts: Buffer[] = []
-    let size = 0
-    req.on('data', (part: Buffer) => {
-      size += part.length
-      if (size > MAX_BODY_BYTES) {
-        fail(new Error('body too large'))
-        ;(req as { destroy?: () => void }).destroy?.()
-      } else parts.push(part)
-    })
-    req.on('end', () => {
-      try {
-        done(JSON.parse(Buffer.concat(parts).toString('utf8') || '{}'))
-      } catch (error) {
-        fail(error)
-      }
-    })
-    req.on('error', fail)
-  })
-}
-
-function reply(
-  res: { statusCode: number; setHeader(name: string, value: string): void; end(body: string): void },
-  status: number,
-  body: unknown,
-): void {
-  res.statusCode = status
-  res.setHeader('content-type', 'application/json')
-  res.setHeader('cache-control', 'no-store')
-  res.end(JSON.stringify(body))
-}
+const filesOf = (store: Jsonl) => inventory(store.root, store.compression, sessionFormatCatalog)
 
 export function apply(ctx: Context): void {
-  void clearLeftovers(ctx).catch((error: unknown) => ctx.logger?.warn?.(`${LOG} startup cleanup: ${message(error)}`))
-  const unregister = ctx.webServer.register({
-    kind: 'exact',
+  let work: Promise<unknown> | undefined
+  let disposed = false
+  async function retry() {
+    const store = await nativeJsonl(ctx)
+    const pending = await queue(ctx)
+    const entries = pending.list()
+    if (!entries.length) return
+    const release = withTargets(ctx, store, entries.map(x => x.id))
+    try {
+      const files = await filesOf(store)
+      const headers = await headersOf(ctx, files)
+      const queued = new Set(entries.map(x => x.id))
+      const deferred = new Set<SessionId>()
+      for (const entry of entries) {
+        try {
+          // Do not delete a parent if a child failed or if a new, unconfirmed
+          // descendant appeared while the plugin was off.
+          const children = subagentDescendants(headers.values(), entry.id)
+          if (children.some(id => !queued.has(id) || deferred.has(id))) throw new Refusal('changed-tree')
+          await erase(ctx, store, entry, files.get(entry.id))
+          await pending.forget(entry.id)
+        } catch (error) {
+          deferred.add(entry.id)
+          ctx.logger.warn('session-purger: cleanup still pending: %s', String(error))
+        }
+      }
+    } finally { await release() }
+  }
+
+  async function purge(id: SessionId, preview: boolean) {
+    const store = await nativeJsonl(ctx)
+    const live = await headersOf(ctx)
+    if (!live.has(id)) throw new Refusal('not-found')
+    const children = subagentDescendants(live.values(), id)
+    if (preview) return { ok: true, dryRun: true, subagents: children.length }
+    const ids = [...children, id]
+    const release = withTargets(ctx, store, ids)
+    try {
+      const audit = await filesOf(store)
+      const actual = await headersOf(ctx, audit)
+      const initial = ids.map(id => live.get(id)!)
+      const current = [...subagentDescendants(actual.values(), id), id]
+      if (JSON.stringify([...current].sort()) !== JSON.stringify([...ids].sort())
+        || initial.some(h => !actual.has(h.id) || !same(h, actual.get(h.id)!))) throw new Refusal('changed-tree')
+      const seen = new Set<string>()
+      for (const h of actual.values()) {
+        if (!ids.some(id => key(id) === key(h.id))) continue
+        if (seen.has(key(h.id))) throw new Refusal('changed-tree')
+        seen.add(key(h.id))
+      }
+      const pending = await queue(ctx)
+      // Archive/stop the requested tree before touching any file, as in v0.3.4.
+      await ctx.workspaceRegistry.archiveSession(id, { stopActivity: true })
+      for (const child of children) await ctx.parallel('workspace/session-stop', { sessionId: child })
+      const rootAgent = ctx.agents.get(id)
+      if (rootAgent) {
+        // The native manager only unblocks a drained root on Agent disposal.
+        // Still take the exact root owner down if one descendant drain fails.
+        try { await ctx.subagents.drainDescendants([rootAgent]) }
+        catch (error) { ctx.logger.warn('session-purger: subagent stop incomplete: %s', String(error)) }
+      }
+      for (const target of ids) {
+        try { await stopRoot(ctx, target, store) }
+        catch (error) { ctx.logger.warn('session-purger: native stop incomplete: %s', String(error)) }
+      }
+      // Closing writers can publish a log that previously only existed in memory.
+      const closed = await filesOf(store)
+      const final = await headersOf(ctx, closed)
+      for (const header of final.values()) if (header.origin === 'subagent' && header.parentSession !== undefined
+        && ids.includes(header.parentSession) && !ids.includes(header.id)) throw new Refusal('changed-tree')
+      const targets = initial.map(header => ({ id: header.id, header }))
+      await pending.remember(targets)
+      const removed: SessionId[] = [], leftover: SessionId[] = []
+      for (const target of targets) {
+        try {
+          // Leave the parent archived until every selected child has cleared.
+          if (target.id === id && leftover.length) throw new Refusal('busy')
+          await erase(ctx, store, target, closed.get(target.id))
+          await pending.forget(target.id)
+          removed.push(target.id)
+        } catch (error) {
+          leftover.push(target.id)
+          ctx.logger.warn('session-purger: queued for retry: %s', String(error))
+        }
+      }
+      return { ok: true, removed, leftover, subagents: children.length }
+    } finally { await release() }
+  }
+
+  ctx.effect(() => {
+    work = retry().catch(error => ctx.logger.warn('session-purger: startup cleanup not run: %s', String(error))).finally(() => { work = undefined })
+    return async () => { disposed = true; await work }
+  }, 'session-purger startup cleanup')
+  ctx.effect(() => ctx.connection.fetch.register({
     path: ENDPOINT,
-    handler: async (req, res) => {
-      if (req.method !== 'POST') return reply(res, 405, { ok: false, reason: 'method' })
-      if (!trusted(req)) return reply(res, 403, { ok: false, reason: 'forbidden' })
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      const reply = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
+      if (request.headers.get(REQUEST_HEADER) !== '1' || request.headers.get('sec-fetch-site') === 'cross-site'
+        || request.headers.get('content-type')?.split(';')[0] !== 'application/json') return reply({ ok: false, reason: 'forbidden' }, 403)
       let body: { sessionId?: unknown; dryRun?: unknown }
       try {
-        body = (await readJson(req)) as { sessionId?: unknown; dryRun?: unknown }
-      } catch (error) {
-        return reply(res, 400, { ok: false, reason: 'bad-request', message: message(error) })
-      }
-      try {
-        const result = await purgeSessionTree(ctx, body.sessionId, { dryRun: body.dryRun === true })
-        return reply(res, result.ok ? 200 : 409, result)
-      } catch (error) {
-        ctx.logger?.error?.(`${LOG} ${message(error)}`)
-        return reply(res, 500, { ok: false, reason: 'internal', message: message(error) })
-      }
+        const text = await request.text()
+        if (text.length > 2048) throw Error()
+        body = JSON.parse(text) as typeof body
+      } catch { return reply({ ok: false, reason: 'invalid-id' }, 400) }
+      if (typeof body?.sessionId !== 'string' || !body.sessionId || body.sessionId.length > 200) return reply({ ok: false, reason: 'invalid-id' }, 400)
+      if (disposed || work !== undefined) return reply({ ok: false, reason: 'busy' }, 409)
+      const task = purge(body.sessionId as SessionId, body.dryRun === true)
+      work = task.then(() => {}, () => {})
+      try { return reply(await task) }
+      catch (error) {
+        const reason = error instanceof Refusal ? error.reason : 'internal'
+        ctx.logger.warn('session-purger: %s', String(error))
+        return reply({ ok: false, reason }, 409)
+      } finally { work = undefined }
     },
-  })
-  ctx.effect(() => unregister, 'dsh-session-purger endpoint')
+  }), 'session-purger endpoint')
 }
