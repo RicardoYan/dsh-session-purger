@@ -1,8 +1,8 @@
 {
   "name": "dsh-session-purger",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
-  "description": "Delete a DSH session together with all its subagent sessions · 永久删除 DSH 会话及其派生的所有子代理会话",
+  "description": "Delete a DSH session together with every session branched from it (subagents and side conversations) · 永久删除 DSH 会话及其派生的所有分支会话（子代理与侧边对话）",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -26,7 +26,8 @@
     "dsh-plugin",
     "deepseek-harness",
     "session",
-    "subagent"
+    "subagent",
+    "side-conversation"
   ],
   "license": "MIT",
   "engines": {

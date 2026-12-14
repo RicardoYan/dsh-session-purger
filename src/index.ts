@@ -49,13 +49,26 @@ type QueueItem = Pending | string
 const identity = (header: SessionHeader) => [header.id, header.createdAt, header.cwd, header.origin, header.parentSession]
 const same = (a: SessionHeader, b: SessionHeader) => JSON.stringify(identity(a)) === JSON.stringify(identity(b))
 
-/** One target tree, deepest first; forks and side chats are not children for deletion. */
-export function subagentDescendants(headers: Iterable<SessionHeader>, parent: SessionId): SessionId[] {
+/**
+ * Whether a header is deleted together with its parent.
+ *
+ * `subagent` sessions and `side` conversations are branches that only make
+ * sense under their source: the host never renders them as standalone rows
+ * (`dsh-client-ui-workspace/src/client/tree.ts:255` hides both), so once the
+ * parent is gone they are unreachable — not archived, not listed, and not
+ * restorable. Ordinary forks carry no `origin` (they keep their own row) and
+ * `rewind` sessions belong to the rewind feature, so neither is a child here.
+ */
+export const cascades = (h: SessionHeader): boolean =>
+  (h.origin === 'subagent' || h.origin === 'side') && h.parentSession !== undefined
+
+/** One target tree, deepest first; forks and rewind sessions are not children. */
+export function sessionDescendants(headers: Iterable<SessionHeader>, parent: SessionId): SessionId[] {
   const byParent = new Map<SessionId, SessionId[]>()
-  for (const h of headers) if (h.origin === 'subagent' && h.parentSession !== undefined) {
-    const children = byParent.get(h.parentSession) ?? []
+  for (const h of headers) if (cascades(h)) {
+    const children = byParent.get(h.parentSession!) ?? []
     children.push(h.id)
-    byParent.set(h.parentSession, children)
+    byParent.set(h.parentSession!, children)
   }
   const stack = [parent], result: SessionId[] = [], seen = new Set<SessionId>()
   for (let id = stack.pop(); id !== undefined; id = stack.pop()) {
@@ -102,8 +115,7 @@ async function headersOf(ctx: Context, files?: ReadonlyMap<string, InventoryEntr
 function withTargets(ctx: Context, store: Jsonl, ids: readonly SessionId[]): Release {
   const selected = new Set(ids.map(key))
   const blocked = (id: string) => selected.has(key(id))
-  const blockedHeader = (h: SessionHeader) => blocked(h.id) ||
-    (h.origin === 'subagent' && h.parentSession !== undefined && blocked(h.parentSession))
+  const blockedHeader = (h: SessionHeader) => blocked(h.id) || (cascades(h) && blocked(h.parentSession!))
   const releases: Release[] = []
   function guard<A>(target: object, method: string, deny: (arg: A) => boolean) {
     const instance = target as Record<string, unknown>
@@ -236,8 +248,10 @@ async function queue(ctx: Context) {
   let items: QueueItem[] = []
   try {
     await ordinaryFolder()
-    const info = await lstat(file)
-    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > 4 * 1024 * 1024) throw new Refusal('unsupported-storage')
+    const info = await lstat(file, { bigint: true })
+    // Same rule as the artifact check: only a known count above 1 proves the
+    // queue file is shared; 0 means the filesystem does not report link counts.
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink > 1n || info.size > 4n * 1024n * 1024n) throw new Refusal('unsupported-storage')
     const value: unknown = JSON.parse(await readFile(file, 'utf8'))
     if (!Array.isArray(value)) throw new Refusal('invalid-leftovers')
     items = value.map((row: unknown): QueueItem => {
@@ -283,8 +297,15 @@ export function apply(ctx: Context): void {
         try {
           // Do not delete a parent if a child failed or if a new, unconfirmed
           // descendant appeared while the plugin was off.
-          const children = subagentDescendants(headers.values(), entry.id)
+          const children = sessionDescendants(headers.values(), entry.id)
           if (children.some(id => !queued.has(id) || deferred.has(id))) throw new Refusal('changed-tree')
+          // A target can be live again on this boot: the client resumes the
+          // session it last showed, and a resumed Agent makes erase() refuse.
+          // Stop it the same way the interactive path does, before touching files.
+          for (const target of [...children, entry.id]) {
+            try { await stopRoot(ctx, target, store) }
+            catch (error) { ctx.logger.warn('session-purger: retry stop incomplete: %s', String(error)) }
+          }
           await erase(ctx, store, entry, files.get(entry.id))
           await pending.forget(entry.id)
         } catch (error) {
@@ -299,7 +320,7 @@ export function apply(ctx: Context): void {
     const store = await nativeJsonl(ctx)
     const live = await headersOf(ctx)
     if (!live.has(id)) throw new Refusal('not-found')
-    const children = subagentDescendants(live.values(), id)
+    const children = sessionDescendants(live.values(), id)
     if (preview) return { ok: true, dryRun: true, subagents: children.length }
     const ids = [...children, id]
     const release = withTargets(ctx, store, ids)
@@ -307,7 +328,7 @@ export function apply(ctx: Context): void {
       const audit = await filesOf(store)
       const actual = await headersOf(ctx, audit)
       const initial = ids.map(id => live.get(id)!)
-      const current = [...subagentDescendants(actual.values(), id), id]
+      const current = [...sessionDescendants(actual.values(), id), id]
       if (JSON.stringify([...current].sort()) !== JSON.stringify([...ids].sort())
         || initial.some(h => !actual.has(h.id) || !same(h, actual.get(h.id)!))) throw new Refusal('changed-tree')
       const seen = new Set<string>()
@@ -334,8 +355,8 @@ export function apply(ctx: Context): void {
       // Closing writers can publish a log that previously only existed in memory.
       const closed = await filesOf(store)
       const final = await headersOf(ctx, closed)
-      for (const header of final.values()) if (header.origin === 'subagent' && header.parentSession !== undefined
-        && ids.includes(header.parentSession) && !ids.includes(header.id)) throw new Refusal('changed-tree')
+      for (const header of final.values()) if (cascades(header)
+        && ids.includes(header.parentSession!) && !ids.includes(header.id)) throw new Refusal('changed-tree')
       const targets = initial.map(header => ({ id: header.id, header }))
       await pending.remember(targets)
       const removed: SessionId[] = [], leftover: SessionId[] = []

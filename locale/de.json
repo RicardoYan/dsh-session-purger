@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Sitzung löschen (dsh-session-purger)",
-    "description": "Löscht eine Sitzung samt aller von ihr gestarteten Subagenten-Sitzungen, statt verwaiste Einträge zu hinterlassen."
+    "description": "Löscht eine Sitzung samt aller von ihr gestarteten Sitzungen (Subagenten und Seitengespräche), statt verwaiste Einträge zu hinterlassen."
   }
 }

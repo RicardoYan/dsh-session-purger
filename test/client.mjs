@@ -281,10 +281,11 @@ answer = async (body) =>
 menu.resolve({ sessionId: 'E' })[0].run()
 tree = render(dialogSlot.component, dialogProps)
 // The dry run is a round trip: the first paint can only say "checking".
-check('the dialog reports progress before the dry run answers', tree.props.description === 'Checking for subagent sessions…')
+check('the dialog reports progress before the dry run answers', tree.props.description === 'Checking for branched sessions…')
 await new Promise((resolve) => setTimeout(resolve, 0))
 tree = render(dialogSlot.component, dialogProps)
-check('the dialog reports the subagent count it will remove', String(tree.props.description).includes('3 subagent'))
+check('the dialog reports the branched session count it will remove',
+  String(tree.props.description).includes('3 sessions branched from it'))
 
 console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed === 0 ? 0 : 1)
