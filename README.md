@@ -6,10 +6,10 @@ DSH 自带的只有归档，会话和它派生的分支记录都还留在磁盘�
 
 ## 安装
 
-适用于 DSH `>=0.3.0-rc.4 <0.4.0-0`；在 `0.3.0-rc.4` 上验证。要求默认本机 `.jsonl.zstd` 会话库。
+适用于 DSH `>=0.3.0-rc.5 <0.4.0-0`；在 `0.3.0-rc.5` 上验证。要求默认本机 `.jsonl.zstd` 会话库。
 
 ```sh
-dsh plugin --profile desktop add github:RicardoYan/dsh-session-purger#v0.4.4
+dsh plugin --profile desktop add github:RicardoYan/dsh-session-purger#v0.4.5
 ```
 
 Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。用 DSH 插件页正常启停，不替换宿主的会话服务。
