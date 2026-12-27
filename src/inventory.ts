@@ -1,4 +1,4 @@
-/** Read-only audit of recognized DSH 0.3.0-rc.1 JSONL artifacts. */
+/** Read-only audit of recognized DSH JSONL generations and their physical identities. */
 import type { BigIntStats } from 'node:fs'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path'
@@ -33,7 +33,7 @@ const windows = process.platform === 'win32'
 const pathKey = (s: string): string => windows ? s.toLowerCase() : s
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const ENOENT = (e: unknown): boolean => (e as NodeJS.ErrnoException)?.code === 'ENOENT'
-const identity = (s: BigIntStats): string => `${s.dev}:${s.ino}`
+const identity = (s: BigIntStats): string => `${s.dev}:${s.ino}:${s.birthtimeNs}`
 const revision = (s: BigIntStats): string => `${identity(s)}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`
 
 /** Match the released backend's UTF-16 escaping, without using an internal TS subpath. */
@@ -53,6 +53,10 @@ function projectKey(cwd: string | undefined): string {
   const slug = escapeUnits(cwd.replace(/[\\/:]+/g, '-')).replace(/^-+/, '') || 'root'
   return `--${slug.slice(0, 251)}--`
 }
+
+/** Canonical layout, including the directory of a queue entry whose header disappeared. */
+export const artifactDirectory = (root: string, h: SessionHeader): string =>
+  join(root, projectKey(h.cwd), escapedSegment(h.id))
 
 function nameVersion(name: string, compression: JsonlCompression): number | undefined {
   const match = /^session(?:\.v([1-9][0-9]*))?\.jsonl(\.zstd)?$/.exec(name)
@@ -191,6 +195,18 @@ export async function verifyInventoryFile(entry: InventoryEntry, name: string): 
   return file
 }
 
+/** Verify the terminal directory even after its last identifying header was
+ * removed. No unknown file is ever adopted into this operation. */
+export async function verifyFooter(path: string, directory: string, lock?: string): Promise<boolean> {
+  if (identity(await directoryStats(directoryPath(path))) !== directory) throw Error('session directory changed')
+  const names = await readdir(path)
+  if (!names.length) return false
+  if (names.length !== 1 || names[0] !== LOCK_FILE || !lock) throw Error('unexpected session directory contents')
+  const s = await privateFile(join(path, LOCK_FILE))
+  if (s.size !== 0n || identity(s) !== lock) throw Error('session lock identity changed')
+  return true
+}
+
 /** Inspect all physical headers; official list() alone silently omits unreadable ones. */
 export async function inventory(root: string, compression: JsonlCompression, catalog: JsonlCatalog): Promise<ReadonlyMap<string, InventoryEntry>> {
   if (catalog.currentVersion !== FORMAT) throw Error('unsupported JSONL catalog version')
@@ -246,7 +262,7 @@ export async function inventory(root: string, compression: JsonlCompression, cat
         const header = decoded.header
         if (decoded.status !== (version === FORMAT ? 'current' : 'migration-required')
           || decoded.storedVersion !== version || !isSessionHeader(header)) throw Error(`invalid JSONL generation header: ${filename}`)
-        const expected = join(rootPath, projectKey(header.cwd), escapedSegment(header.id), name)
+        const expected = join(artifactDirectory(rootPath, header), name)
         if (expected !== filename && (pathKey(expected) !== pathKey(filename) || await realpath(expected) !== await realpath(filename))) {
           throw Error(`JSONL header does not identify its file: ${filename}`)
         }

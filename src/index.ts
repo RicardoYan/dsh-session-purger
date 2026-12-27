@@ -1,22 +1,23 @@
-/** Original archive → stop → delete flow, using the stock 0.3.0-rc.1 services. */
-import { randomBytes } from 'node:crypto'
-import { lstat, mkdir, readFile, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+/** Confirm an exact subtree, stop it, and remove only audited local JSONL artifacts. */
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { createHash, randomBytes } from 'node:crypto'
+import { lstat, mkdir, open, readFile, realpath, rename, rmdir, unlink } from 'node:fs/promises'
+import { dirname, isAbsolute, join } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-app-boot'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { Session, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
-import type {} from '@deepseek-ai/dsh-session-persistence'
+import type { SessionDeletionReservation } from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-session-store'
 import type {} from '@deepseek-ai/dsh-storage-domain'
-import type {} from '@deepseek-ai/dsh-subagent'
 import type { Workspace, WorkspaceRecord } from '@deepseek-ai/dsh-workspace'
 import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
-import { assertInventoryLocation, inventory, isSessionHeader, verifyInventoryFile, type InventoryEntry } from './inventory.js'
+import { artifactDirectory, assertInventoryLocation, inventory, isSessionHeader, verifyFooter, verifyInventoryFile, type InventoryEntry } from './inventory.js'
 
 export const name = 'dsh-session-purger'
-export const inject = ['connection', 'profileContext', 'agents', 'sessions', 'subagents', 'sessionPersistence', 'storageDomain', 'workspaceRegistry']
+export const inject = ['connection', 'profileContext', 'agents', 'sessions', 'sessionPersistence', 'storageDomain', 'workspaceRegistry']
 export const ENDPOINT = '/api/dsh-session-purger/purge'
 export const REQUEST_HEADER = 'x-dsh-session-purger'
 const original = Symbol.for('cordis.original')
@@ -29,7 +30,6 @@ const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === '
 // POSIX paths or let two case-variant ids collide.
 const foldsCase = process.platform === 'win32'
 const pathKey = (path: string) => foldsCase ? path.toLowerCase() : path
-const key = (id: string) => id
 
 class Refusal extends Error {
   constructor(readonly reason: string, message = reason) { super(message) }
@@ -39,14 +39,16 @@ type Release = () => void | Promise<void>
 type NativeWriter = { readonly closeCompletion?: Promise<void>; drainLive(): Promise<void>; flush(): Promise<void> }
 type Tracker = {
   writers: Map<SessionId, NativeWriter | null>
+  pendingEntries(): Iterable<[SessionId, { header: SessionHeader }]>
   registerCreated(header: SessionHeader, ...rest: unknown[]): unknown
   claimWrite(id: SessionId): unknown
 }
-type Jsonl = { root: string; compression: 'zstd' | 'none'; tracker: Tracker; acquireWriteLease(header: SessionHeader): Promise<{ release(): Promise<void> }> }
-type Pending = { id: SessionId; header: SessionHeader }
+type Jsonl = { root: string; compression: 'zstd' | 'none'; tracker: Tracker; deletionOwner: { forgetDeleted(id: SessionId, directory: string): void } }
+type Footer = { directory: string; lock?: string }
+type Pending = { id: SessionId; header: SessionHeader; footer?: Footer }
 type QueueItem = Pending | string
 
-const identity = (header: SessionHeader) => [header.id, header.createdAt, header.cwd, header.origin, header.parentSession]
+const identity = (h: SessionHeader) => [h.id, h.createdAt, h.cwd, h.origin, h.parentSession, h.isSeeded, h.delegationDepth ?? 0, h.agentPreset]
 const same = (a: SessionHeader, b: SessionHeader) => JSON.stringify(identity(a)) === JSON.stringify(identity(b))
 
 /**
@@ -83,38 +85,38 @@ export function sessionDescendants(headers: Iterable<SessionHeader>, parent: Ses
 async function nativeJsonl(ctx: Context): Promise<Jsonl> {
   const store = raw(ctx.sessionPersistence) as unknown as Jsonl
   const home = ctx.profileContext.home
-  // This port is limited to the native local JSONL backend: whatever the host
-  // exposes must be the shape this plugin knows how to take apart safely.
+  // The extra audit and admission policy apply only to the known local store.
   if (!isAbsolute(home) || !store.tracker || !(store.tracker.writers instanceof Map)
-    || typeof store.acquireWriteLease !== 'function' || typeof store.root !== 'string' || pathKey(store.root) !== pathKey(join(home, 'sessions'))
+    || !ctx.sessionPersistence.capabilities().delete || typeof store.tracker.pendingEntries !== 'function'
+    || typeof store.deletionOwner?.forgetDeleted !== 'function' || typeof store.root !== 'string' || pathKey(store.root) !== pathKey(join(home, 'sessions'))
     || !['zstd', 'none'].includes(store.compression) || pathKey(await realpath(home)) !== pathKey(home)) throw new Refusal('unsupported-storage')
   return store
 }
 
-async function headersOf(ctx: Context, files?: ReadonlyMap<string, InventoryEntry>) {
+async function inspectTree(ctx: Context, store: Jsonl) {
   const headers = new Map<SessionId, SessionHeader>()
   const remember = (header: SessionHeader) => {
     const before = headers.get(header.id)
     if (before && !same(before, header)) throw new Refusal('changed-tree')
     headers.set(header.id, header)
   }
-  for (const item of files?.values() ?? []) remember(item.header)
-  for (const row of await ctx.sessionPersistence.list()) {
-    if (files && row.location) {
-      const item = files.get(row.header.id)
-      if (!item || row.location.kind !== 'jsonl') throw new Refusal('changed-tree')
-      assertInventoryLocation(item, row.location.path)
-    }
-    remember(row.header)
-  }
+  // Official list() also reaps deletion residue. Do not let a preview (or a
+  // retry) sweep directories unrelated to the user's selection.
+  for (const [, item] of store.tracker.pendingEntries()) remember(item.header)
+  let files: ReadonlyMap<string, InventoryEntry>
+  try { files = await inventory(store.root, store.compression, sessionFormatCatalog) }
+  catch (error) { throw new Refusal('unsafe-inventory', String(error)) }
+  for (const item of files.values()) remember(item.header)
   for (const session of ctx.sessions.list()) remember(session.header)
-  return headers
+  return { headers, files }
 }
+
+const reserving = new AsyncLocalStorage<SessionId>()
 
 /** Temporarily gate only the IDs we are deleting, without replacing a Cordis service. */
 function withTargets(ctx: Context, store: Jsonl, ids: readonly SessionId[]): Release {
-  const selected = new Set(ids.map(key))
-  const blocked = (id: string) => selected.has(key(id))
+  const selected = new Set<string>(ids)
+  const blocked = (id: string) => selected.has(id)
   const blockedHeader = (h: SessionHeader) => blocked(h.id) || (cascades(h) && blocked(h.parentSession!))
   const releases: Release[] = []
   function guard<A>(target: object, method: string, deny: (arg: A) => boolean) {
@@ -135,7 +137,9 @@ function withTargets(ctx: Context, store: Jsonl, ids: readonly SessionId[]): Rel
   const release = () => { for (const undo of releases.reverse()) void undo() }
   try {
     guard(store.tracker, 'registerCreated', blockedHeader)
-    guard(store.tracker, 'claimWrite', blocked)
+    // rc1 reserveDeletion() itself claims the writer after an await. Admit
+    // only our reservation for this exact id, never a simultaneous resume.
+    guard(store.tracker, 'claimWrite', (id: SessionId) => blocked(id) && reserving.getStore() !== id)
     guard(raw(ctx.sessions), 'enter', (session: Session) => blockedHeader(session.header))
     return release
   } catch (error) { release(); throw error }
@@ -145,7 +149,7 @@ type EffectMeta = { label: string; children?: EffectMeta[] }
 type NativeEffect = Release & { [effect]?: EffectMeta }
 type NativeFiber = { _disposables?: Iterable<NativeEffect> }
 
-/** 0.3.0-rc.1 does not return the owner handle from agents.get(). Use only the
+/** agents.get() does not return the owner handle. Use only the
  * exact native lifecycle effect, identified by the Agent's own scope metadata. */
 function ownerEffect(ctx: Context, agent: Agent, writer: NativeWriter | undefined): NativeEffect | undefined {
   const native = raw(agent) as Agent & { scope?: { rawDispose: NativeEffect }; session: Session & { data?: { handle?: NativeWriter } } }
@@ -165,13 +169,14 @@ function ownerEffect(ctx: Context, agent: Agent, writer: NativeWriter | undefine
   return owners.length === 1 ? owners[0] : undefined
 }
 
-async function stopRoot(ctx: Context, id: SessionId, store: Jsonl): Promise<void> {
+async function stopRoot(ctx: Context, id: SessionId, store: Jsonl, signal: AbortSignal): Promise<void> {
   const agent = ctx.agents.get(id)
   const writer = store.tracker.writers.get(id)
   if (!agent || writer === null) return
   const owner = ownerEffect(ctx, agent, writer)
   if (!owner) return // Unsupported/in-flight owner stays on the original retry path.
   if (writer?.closeCompletion === undefined && writer !== undefined) { await writer.drainLive(); await writer.flush() }
+  signal.throwIfAborted()
   await owner()
 }
 
@@ -203,34 +208,76 @@ async function removeMembership(ctx: Context, id: SessionId): Promise<void> {
   }
 }
 
-async function erase(ctx: Context, store: Jsonl, target: Pending, entry?: InventoryEntry): Promise<void> {
+/** Return false only on a definite miss; permission errors do not mean gone. */
+async function exists(path: string): Promise<boolean> {
+  try { await lstat(path); return true } catch (error) { if (missing(error)) return false; throw error }
+}
+
+async function finishFooter(directory: string, tail: string, proof?: Footer): Promise<void> {
+  const present = await exists(directory)
+  const privateTail = process.platform !== 'win32' && await exists(tail)
+  if (!present && !privateTail) return
+  if (!proof || present && privateTail) throw new Refusal('unsafe-inventory')
+  let path = privateTail ? tail : directory
+  const lock = await verifyFooter(path, proof.directory, proof.lock)
+  if (lock && process.platform !== 'win32' && !privateTail) {
+    // A flock belongs to an inode, not its name. Move the verified lock-only
+    // directory out of the active namespace before unlinking that inode.
+    await rename(directory, tail)
+    path = tail
+  }
+  if (lock) {
+    if (!await verifyFooter(path, proof.directory, proof.lock)) throw new Refusal('unsafe-inventory')
+    await unlink(join(path, 'session.lock'))
+  }
+  await verifyFooter(path, proof.directory)
+  await rmdir(path)
+}
+
+/** The caller holds the official deletion reservation throughout. Unlike its
+ * recursive delete(), unlink only individual files that passed the audit. */
+async function erase(ctx: Context, store: Jsonl, target: Pending, entry: InventoryEntry | undefined,
+    saveFooter: (proof: Footer) => Promise<void>): Promise<void> {
   const { id, header } = target
-  if (ctx.agents.get(id) || ctx.sessions.get(id) || [...store.tracker.writers.keys()].some(candidate => key(candidate) === key(id))) {
+  if (ctx.agents.get(id) || ctx.sessions.get(id)) {
     throw new Refusal('busy')
   }
   const current = await ctx.sessionPersistence.stat(id)
-  if (current && !same(current.header, header)) throw new Refusal('changed-tree')
+  if (current && (!entry || !same(current.header, header))) throw new Refusal('changed-tree')
+  const directory = artifactDirectory(store.root, header)
+  // Unlike encoded Session ids, this sibling name contains a literal '~p'.
+  // It is not DSH's deletion-residue namespace (which list() recursively removes).
+  const lockTail = join(dirname(directory), `~purger-${createHash('sha256').update(id).digest('hex')}`)
+  let proof = target.footer
   if (entry) {
     if (!same(entry.header, header) || entry.unpublished) throw new Refusal('changed-tree')
     if (!current?.location || current.location.kind !== 'jsonl') throw new Refusal('changed-tree')
     assertInventoryLocation(entry, current.location.path)
-    const lease = await store.acquireWriteLease(header)
-    try {
-      for (const name of entry.files) await verifyInventoryFile(entry, name)
-      // Keep the primary header until the other generations are gone, so a
-      // partial removal preserves the identifiability of the next retry.
-      const primary = entry.files.find(name => join(entry.directory, name) === entry.location)
-      for (const name of entry.files) if (name !== primary) await unlink(await verifyInventoryFile(entry, name))
-      if (primary !== undefined) await unlink(await verifyInventoryFile(entry, primary))
-      await rmdir(entry.directory)
-    } finally { await lease.release() }
+    if (proof && proof.directory !== entry.directoryIdentity) throw new Refusal('changed-tree')
+    if (process.platform !== 'win32' && await exists(lockTail)) throw new Refusal('unsafe-inventory')
+    for (const name of entry.files) await verifyInventoryFile(entry, name)
+    const primary = entry.files.find(name => join(entry.directory, name) === entry.location)
+    if (!primary) throw new Refusal('changed-tree')
+    // Keep the primary header until all older generations have gone. Leave
+    // the lock inode in place until no log can be opened under it.
+    for (const name of entry.files) if (name !== primary && name !== 'session.lock') await unlink(await verifyInventoryFile(entry, name))
+    const lock = entry.revisions.get('session.lock')?.split(':').slice(0, 3).join(':')
+    if (proof && proof.lock !== lock) throw new Refusal('changed-tree')
+    if (!proof) {
+      proof = { directory: entry.directoryIdentity, ...(lock ? { lock } : {}) }
+      await saveFooter(proof)
+    }
+    await unlink(await verifyInventoryFile(entry, primary))
+    // Search must hear about the vanished log even if the directory footer fails.
+    store.deletionOwner.forgetDeleted(id, entry.directory)
   }
-  if (await ctx.sessionPersistence.stat(id)) throw new Refusal('busy')
+  await finishFooter(directory, lockTail, proof)
+  if (!entry) store.deletionOwner.forgetDeleted(id, directory)
+  if (await ctx.sessionPersistence.stat(id)) throw new Refusal('changed-tree')
   const registry = ctx.workspaceRegistry
   await removeMembership(ctx, id)
-  const known = raw(registry) as unknown as { headers?: Map<SessionId, SessionHeader>; sessionPaths?: Map<SessionId, string> }
-  known.headers?.delete(id)
-  known.sessionPaths?.delete(id)
+  const known = raw(registry) as unknown as { headers: Map<SessionId, SessionHeader> }
+  known.headers.delete(id)
   await ctx.storageDomain.get('session_projcache')?.table('sessions').delete(id)
   await registry.unpinSession(id)
   await registry.unarchiveSession(id)
@@ -257,123 +304,204 @@ async function queue(ctx: Context) {
     items = value.map((row: unknown): QueueItem => {
       if (typeof row === 'string') return row
       const candidate = row as Partial<Pending> | null
-      if (!candidate || !isSessionHeader(candidate.header) || candidate.id !== candidate.header.id) throw new Refusal('invalid-leftovers')
-      return { id: candidate.header.id, header: candidate.header }
+      const originalHeader = candidate?.header
+      const header = originalHeader && !Object.hasOwn(originalHeader, 'delegationDepth')
+        ? { ...originalHeader, delegationDepth: 0 } : originalHeader
+      if (!candidate || !isSessionHeader(header) || candidate.id !== header.id) throw new Refusal('invalid-leftovers')
+      const proof = candidate.footer
+      const stamp = (s: unknown) => typeof s === 'string' && /^\d+:\d+:\d+$/.test(s)
+      if (proof !== undefined && (!proof || !stamp(proof.directory) || (proof.lock !== undefined && !stamp(proof.lock)))) {
+        throw new Refusal('invalid-leftovers')
+      }
+      return { id: header.id, header, ...(proof ? { footer: proof } : {}) }
     })
   } catch (error) { if (!missing(error)) throw error }
   async function save(next: QueueItem[]) {
-    await mkdir(folder, { recursive: true })
+    const contents = JSON.stringify(next)
+    if (Buffer.byteLength(contents) > 4 * 1024 * 1024) throw new Refusal('invalid-leftovers')
+    await mkdir(folder, { recursive: true, mode: 0o700 })
     await ordinaryFolder()
     const temporary = join(folder, `leftovers-${randomBytes(8).toString('hex')}.tmp`)
-    await writeFile(temporary, JSON.stringify(next), { flag: 'wx', flush: true })
-    await rename(temporary, file)
+    const handle = await open(temporary, 'wx', 0o600)
+    try {
+      try { await handle.writeFile(contents); await handle.sync() }
+      finally { await handle.close() }
+      // Keep the already-flushed inode; Windows may briefly refuse replacement
+      // while another reader has the destination open. Never delete the old queue.
+      for (let attempt = 0; ; attempt++) {
+        try { await rename(temporary, file); break }
+        catch (error) {
+          const code = (error as NodeJS.ErrnoException).code ?? ''
+          if (process.platform !== 'win32' || attempt >= 8 || !['EPERM', 'EACCES', 'EBUSY'].includes(code)) throw error
+          await wait(Math.min(20 * 2 ** attempt, 200))
+        }
+      }
+    } catch (error) {
+      await unlink(temporary)
+      throw error
+    }
     items = next
   }
   const idOf = (row: QueueItem) => typeof row === 'string' ? row : row.id
+  if (new Set(items.map(idOf)).size !== items.length) throw new Refusal('invalid-leftovers')
   return {
     list: () => items.filter((x): x is Pending => typeof x !== 'string'),
-    remember: (rows: Pending[]) => save([...items.filter(row => !rows.some(item => item.id === idOf(row))), ...rows]),
+    remember: (rows: Pending[]) => {
+      const replacements = new Map(rows.map(row => [row.id, row.header]))
+      for (const item of items) {
+        const next = replacements.get(idOf(item) as SessionId)
+        if (next && (typeof item === 'string' || !same(item.header, next))) throw new Refusal('changed-tree')
+      }
+      return save([...items.filter(row => !replacements.has(idOf(row) as SessionId)), ...rows])
+    },
+    footer: (row: Pending, footer: Footer) => save(items.map(item => typeof item !== 'string' && item.id === row.id
+      ? { ...item, footer } : item)),
     forget: (id: SessionId) => save(items.filter(row => idOf(row) !== id)),
   }
 }
 
-const filesOf = (store: Jsonl) => inventory(store.root, store.compression, sessionFormatCatalog)
+type Snapshot = Awaited<ReturnType<typeof inspectTree>>
+
+/** Partition old and new identity records using only the edges in the saved
+ * queue. Rebuilding retry groups from today's tree would extend consent. */
+function queuedTrees(rows: Pending[]): Pending[][] {
+  const saved = new Map(rows.map(row => [row.id, row]))
+  const roots = rows.filter(({ header }) => !cascades(header) || !saved.has(header.parentSession!))
+  const trees = roots.map(({ id }) => [...sessionDescendants(rows.map(row => row.header), id), id].map(key => saved.get(key)!))
+  if (trees.reduce((size, tree) => size + tree.length, 0) !== rows.length) throw new Refusal('invalid-leftovers')
+  return trees
+}
+
+function checkTree({ headers, files }: Snapshot, rows: Pending[], allowGone: boolean): void {
+  const root = rows.at(-1)!.header
+  if (root.origin === 'subagent' && root.parentSession && headers.has(root.parentSession)) throw new Refusal('subagent-owned')
+  const saved = new Set(rows.map(row => row.id))
+  for (const { id, header } of rows) {
+    const actual = headers.get(id)
+    if (actual ? !same(actual, header) : !allowGone) throw new Refusal('changed-tree')
+    if (files.get(id)?.unpublished) throw new Refusal('changed-tree')
+  }
+  for (const h of headers.values()) {
+    if (cascades(h) && saved.has(h.parentSession!) && !saved.has(h.id)) throw new Refusal('changed-tree')
+  }
+}
+
+/** Use the registry's own configured stop deadline, but do not proceed with
+ * any removal after a listener rejection or timeout. Already stopped work is
+ * not restarted; the identity queue remains eligible for a later attempt. */
+async function stopTree(ctx: Context, store: Jsonl, ids: SessionId[]): Promise<void> {
+  const { deleteReleaseTimeoutMs: ms } = raw(ctx.workspaceRegistry) as unknown as { deleteReleaseTimeoutMs: number }
+  if (!Number.isSafeInteger(ms) || ms <= 0) throw new Refusal('unsupported-storage')
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const limit = new AbortController()
+  try {
+    await Promise.race([
+      (async () => {
+        await ctx.parallel('workspace/session-stop', { sessionIds: ids })
+        // Managed subagents are released by their owner on the event. The
+        // Web controller can still own an open loop Agent after it settles.
+        for (const id of ids.toReversed()) {
+          limit.signal.throwIfAborted()
+          await stopRoot(ctx, id, store, limit.signal)
+        }
+      })(),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => { limit.abort(); reject(new Refusal('busy')) }, ms) }),
+    ])
+  } finally { clearTimeout(timer) }
+}
 
 export function apply(ctx: Context): void {
   let work: Promise<unknown> | undefined
   let disposed = false
-  async function retry() {
-    const store = await nativeJsonl(ctx)
-    const pending = await queue(ctx)
-    const entries = pending.list()
-    if (!entries.length) return
-    const release = withTargets(ctx, store, entries.map(x => x.id))
+  // A closed dialog or a plugin reload never authorizes a different tree.
+  // Bound abandoned previews without a cleanup timer or persisted secrets.
+  const previews = new Map<string, Pending[]>()
+  async function execute(store: Jsonl, rows: Pending[], pending: Awaited<ReturnType<typeof queue>>, retry: boolean) {
+    const root = rows.at(-1)!.id
+    const ids = rows.map(row => row.id)
+    const release = withTargets(ctx, store, ids)
+    const reservations = new Map<SessionId, SessionDeletionReservation>()
+    const reserve = async (id: SessionId) => {
+      reservations.set(id, await reserving.run(id, () => ctx.sessionPersistence.reserveDeletion(id)))
+    }
+    const removed: SessionId[] = []
     try {
-      const files = await filesOf(store)
-      const headers = await headersOf(ctx, files)
-      const queued = new Set(entries.map(x => x.id))
-      const deferred = new Set<SessionId>()
-      for (const entry of entries) {
-        try {
-          // Do not delete a parent if a child failed or if a new, unconfirmed
-          // descendant appeared while the plugin was off.
-          const children = sessionDescendants(headers.values(), entry.id)
-          if (children.some(id => !queued.has(id) || deferred.has(id))) throw new Refusal('changed-tree')
-          // A target can be live again on this boot: the client resumes the
-          // session it last showed, and a resumed Agent makes erase() refuse.
-          // Stop it the same way the interactive path does, before touching files.
-          for (const target of [...children, entry.id]) {
-            try { await stopRoot(ctx, target, store) }
-            catch (error) { ctx.logger.warn('session-purger: retry stop incomplete: %s', String(error)) }
-          }
-          await erase(ctx, store, entry, files.get(entry.id))
-          await pending.forget(entry.id)
-        } catch (error) {
-          deferred.add(entry.id)
-          ctx.logger.warn('session-purger: cleanup still pending: %s', String(error))
+      const before = await inspectTree(ctx, store)
+      checkTree(before, rows, retry)
+      if (!retry) await pending.remember(rows)
+      try {
+        // Cold targets may belong to another process. Lock them before any
+        // stop or archive side effect, then compare identities once more.
+        for (const id of ids.toReversed()) {
+          if (!ctx.agents.get(id) && !ctx.sessions.get(id)) await reserve(id)
         }
+        const admitted = await inspectTree(ctx, store)
+        checkTree(admitted, rows, retry)
+        const liveIds = ids.toReversed().filter(id => admitted.headers.has(id))
+        if (liveIds.length) await stopTree(ctx, store, liveIds)
+        for (const id of ids.toReversed()) {
+          if (ctx.agents.get(id) || ctx.sessions.get(id)) throw new Refusal('busy')
+          if (!reservations.has(id)) await reserve(id)
+        }
+        const locked = await inspectTree(ctx, store)
+        checkTree(locked, rows, true)
+        if (locked.headers.has(root) && !ctx.workspaceRegistry.archivedSessionIds.includes(root)) {
+          await ctx.workspaceRegistry.archiveSession(root)
+        }
+        for (const row of rows) {
+          // Stop on a failure: no ancestor may be deleted ahead of a child.
+          await erase(ctx, store, row, locked.files.get(row.id), proof => pending.footer(row, proof))
+          await pending.forget(row.id)
+          removed.push(row.id)
+        }
+      } catch (error) {
+        ctx.logger.warn('session-purger: confirmed cleanup pending: %s', String(error))
       }
-    } finally { await release() }
+      return { ok: true, removed, leftover: ids.slice(removed.length), subagents: rows.length - 1 }
+    } finally {
+      try { await Promise.all([...reservations.values()].map(item => item.release())) }
+      finally {
+        await release()
+        // This is a notification, not a deletion veto. Report only completed
+        // members, once per tree, root first as on the native operation.
+        if (removed.length) ctx.parallel('workspace/session-deleted', { sessionIds: removed.toReversed() })
+          .catch(error => ctx.logger.warn('session-purger: deletion observer failed: %s', String(error)))
+      }
+    }
   }
 
-  async function purge(id: SessionId, preview: boolean) {
+  async function retry() {
+    const pending = await queue(ctx)
+    const trees = queuedTrees(pending.list())
+    if (!trees.length) return
     const store = await nativeJsonl(ctx)
-    const live = await headersOf(ctx)
-    if (!live.has(id)) throw new Refusal('not-found')
-    const children = sessionDescendants(live.values(), id)
-    if (preview) return { ok: true, dryRun: true, subagents: children.length }
-    const ids = [...children, id]
-    const release = withTargets(ctx, store, ids)
-    try {
-      const audit = await filesOf(store)
-      const actual = await headersOf(ctx, audit)
-      const initial = ids.map(id => live.get(id)!)
-      const current = [...sessionDescendants(actual.values(), id), id]
-      if (JSON.stringify([...current].sort()) !== JSON.stringify([...ids].sort())
-        || initial.some(h => !actual.has(h.id) || !same(h, actual.get(h.id)!))) throw new Refusal('changed-tree')
-      const seen = new Set<string>()
-      for (const h of actual.values()) {
-        if (!ids.some(id => key(id) === key(h.id))) continue
-        if (seen.has(key(h.id))) throw new Refusal('changed-tree')
-        seen.add(key(h.id))
-      }
-      const pending = await queue(ctx)
-      // Archive/stop the requested tree before touching any file, as in v0.3.4.
-      await ctx.workspaceRegistry.archiveSession(id, { stopActivity: true })
-      for (const child of children) await ctx.parallel('workspace/session-stop', { sessionId: child })
-      const rootAgent = ctx.agents.get(id)
-      if (rootAgent) {
-        // The native manager only unblocks a drained root on Agent disposal.
-        // Still take the exact root owner down if one descendant drain fails.
-        try { await ctx.subagents.drainDescendants([rootAgent]) }
-        catch (error) { ctx.logger.warn('session-purger: subagent stop incomplete: %s', String(error)) }
-      }
-      for (const target of ids) {
-        try { await stopRoot(ctx, target, store) }
-        catch (error) { ctx.logger.warn('session-purger: native stop incomplete: %s', String(error)) }
-      }
-      // Closing writers can publish a log that previously only existed in memory.
-      const closed = await filesOf(store)
-      const final = await headersOf(ctx, closed)
-      for (const header of final.values()) if (cascades(header)
-        && ids.includes(header.parentSession!) && !ids.includes(header.id)) throw new Refusal('changed-tree')
-      const targets = initial.map(header => ({ id: header.id, header }))
-      await pending.remember(targets)
-      const removed: SessionId[] = [], leftover: SessionId[] = []
-      for (const target of targets) {
-        try {
-          // Leave the parent archived until every selected child has cleared.
-          if (target.id === id && leftover.length) throw new Refusal('busy')
-          await erase(ctx, store, target, closed.get(target.id))
-          await pending.forget(target.id)
-          removed.push(target.id)
-        } catch (error) {
-          leftover.push(target.id)
-          ctx.logger.warn('session-purger: queued for retry: %s', String(error))
-        }
-      }
-      return { ok: true, removed, leftover, subagents: children.length }
-    } finally { await release() }
+    for (const tree of trees) {
+      try { await execute(store, tree, pending, true) }
+      catch (error) { ctx.logger.warn('session-purger: cleanup still pending: %s', String(error)) }
+    }
+  }
+
+  async function purge(id: SessionId, preview: boolean, token: unknown) {
+    const store = await nativeJsonl(ctx)
+    if (!preview) {
+      const rows = typeof token === 'string' ? previews.get(token) : undefined
+      if (!rows || rows.at(-1)?.id !== id) throw new Refusal('invalid-confirmation')
+      previews.delete(token as string)
+      return execute(store, rows, await queue(ctx), false)
+    }
+    const state = await inspectTree(ctx, store)
+    if (!state.headers.has(id)) throw new Refusal('not-found')
+    const rows = [...sessionDescendants(state.headers.values(), id), id].map(id => {
+      const header = state.headers.get(id)!
+      // The physical v4 header normalizes a missing root depth to zero. Save
+      // it in that form even when the target is still live-only.
+      return { id, header: { ...header, delegationDepth: header.delegationDepth ?? 0 } }
+    })
+    checkTree(state, rows, false)
+    const confirmation = randomBytes(24).toString('hex')
+    if (previews.size >= 64) previews.delete(previews.keys().next().value!)
+    previews.set(confirmation, rows)
+    return { ok: true, dryRun: true, subagents: rows.length - 1, confirmation }
   }
 
   ctx.effect(() => {
@@ -388,7 +516,7 @@ export function apply(ctx: Context): void {
       const reply = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
       if (request.headers.get(REQUEST_HEADER) !== '1' || request.headers.get('sec-fetch-site') === 'cross-site'
         || request.headers.get('content-type')?.split(';')[0] !== 'application/json') return reply({ ok: false, reason: 'forbidden' }, 403)
-      let body: { sessionId?: unknown; dryRun?: unknown }
+      let body: { sessionId?: unknown; dryRun?: unknown; confirmation?: unknown }
       try {
         const text = await request.text()
         if (text.length > 2048) throw Error()
@@ -396,7 +524,7 @@ export function apply(ctx: Context): void {
       } catch { return reply({ ok: false, reason: 'invalid-id' }, 400) }
       if (typeof body?.sessionId !== 'string' || !body.sessionId || body.sessionId.length > 200) return reply({ ok: false, reason: 'invalid-id' }, 400)
       if (disposed || work !== undefined) return reply({ ok: false, reason: 'busy' }, 409)
-      const task = purge(body.sessionId as SessionId, body.dryRun === true)
+      const task = purge(body.sessionId as SessionId, body.dryRun === true, body.confirmation)
       work = task.then(() => {}, () => {})
       try { return reply(await task) }
       catch (error) {

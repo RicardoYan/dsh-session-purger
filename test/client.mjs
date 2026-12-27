@@ -20,6 +20,7 @@ const check = (label, condition) => {
 
 const state = []
 const deps = []
+const cleanups = []
 let cursor = 0
 let dirty = false
 let effects = []
@@ -43,7 +44,10 @@ const React = {
     const changed = previous === undefined || next === undefined || next.length !== previous.length || next.some((value, index) => value !== previous[index])
     if (!changed) return
     deps[slot] = next
-    effects.push(fn)
+    effects.push(() => {
+      cleanups[slot]?.()
+      cleanups[slot] = fn()
+    })
   },
   useSyncExternalStore(_subscribe, get) {
     return get()
@@ -102,10 +106,11 @@ const localStorage = (() => {
 
 /** Every purge the bundle requested, in order. */
 const calls = []
-let answer = async (body) =>
-  body.dryRun === true
-    ? { status: 200, data: { ok: true, dryRun: true, subagents: 2 } }
-    : { status: 200, data: { ok: true, removed: [body.sessionId], leftover: [] } }
+let answer
+let previewNumber = 0
+const preview = (sessionId, subagents = 0) => ({
+  status: 200, data: { ok: true, dryRun: true, subagents, confirmation: `${sessionId}:${++previewNumber}` },
+})
 
 const fetch = async (_url, init) => {
   const body = JSON.parse(init.body)
@@ -128,6 +133,7 @@ const bundle = registration.factory((id) => {
 // --- fake client context -----------------------------------------------------
 
 const dictionaries = {}
+let locale = 'en'
 let menu
 const registrations = {}
 const ctx = {
@@ -137,8 +143,8 @@ const ctx = {
     register: (ns, dicts) => ((dictionaries[ns] = dicts), () => {}),
     bind: (ns) => (key, params) =>
       params === undefined
-        ? dictionaries[ns].en[key]
-        : Object.entries(params).reduce((out, [name, value]) => out.replace(`{${name}}`, String(value)), dictionaries[ns].en[key]),
+        ? dictionaries[ns][locale][key]
+        : Object.entries(params).reduce((out, [name, value]) => out.replace(`{${name}}`, String(value)), dictionaries[ns][locale][key]),
   },
   inject: (_names, fn) => fn({ contextMenus: { register: (entry) => void (menu = entry) } }),
   slots: {
@@ -160,6 +166,12 @@ const toastSlot = registrations['dsh-session-purger.notice']
 const t = ctx.locale.bind('dsh-session-purger')
 const dialogProps = { ...dialogSlot.options.inject(), t }
 const toastProps = { ...toastSlot.options.inject(), t }
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+const dialog = () => render(dialogSlot.component, dialogProps)
+const action = tree => find(tree, 'Button', t('dialog.action'))
+const liveCalls = () => calls.filter(call => call.dryRun !== true)
+const open = id => menu.resolve({ sessionId: id })[0].run()
+const settlePreview = async () => { dialog(); await tick(); return dialog() }
 
 // --- the menu entry ----------------------------------------------------------
 
@@ -175,25 +187,37 @@ check('menu opens the dialog on its target', dialogProps.store.get()?.sessionId 
 // --- confirming closes the dialog before the Host answers --------------------
 
 const held = []
+const expected = new Map()
 answer = async (body) => {
-  if (body.dryRun === true) return { status: 200, data: { ok: true, dryRun: true, subagents: 2 } }
+  if (body.dryRun === true) {
+    const reply = preview(body.sessionId, 2)
+    expected.set(body.sessionId, reply.data.confirmation)
+    return reply
+  }
   await new Promise((resolve) => held.push(resolve))
   return { status: 200, data: { ok: true, removed: [body.sessionId], leftover: [] } }
 }
 
-let tree = render(dialogSlot.component, dialogProps)
+let tree = dialog()
 check('dialog renders while a target is pending', tree !== null)
-const confirm = find(tree, 'Button', 'Delete permanently')
-check('dialog offers the confirm action', confirm !== undefined)
+check('the confirmation names the selected session', tree.props.title === 'Permanently delete “demo”?')
+check('the action stays disabled while checking', action(tree).props.disabled)
+action(tree).props.onClick()
+check('clicking while checking cannot purge', liveCalls().length === 0)
+await tick()
+tree = dialog()
+const confirm = action(tree)
+check('the verified preview enables the action', !confirm.props.disabled)
 
 confirm.props.onClick()
 check('confirming closes the dialog at once', dialogProps.store.get() === null)
 check('the purge is still in flight', calls.filter((call) => call.dryRun !== true).length === 1)
+confirm.props.onClick()
 
 // --- purges run one at a time ------------------------------------------------
 
 menu.resolve({ sessionId: 'B', displayTitle: 'other' })[0].run()
-tree = render(dialogSlot.component, dialogProps)
+tree = await settlePreview()
 find(tree, 'Button', 'Delete permanently').props.onClick()
 check('a second target queues a second purge', calls.filter((call) => call.dryRun !== true).length === 1)
 
@@ -201,6 +225,8 @@ held.shift()()
 await new Promise((resolve) => setTimeout(resolve, 0))
 check('the queued purge starts once the first settles', calls.filter((call) => call.dryRun !== true).length === 2)
 check('both purges target their own session', calls.filter((call) => call.dryRun !== true).map((call) => call.sessionId).join(',') === 'A,B')
+check('each queued request uses only the token from its own preview', liveCalls().every(call =>
+  Object.keys(call).sort().join(',') === 'confirmation,sessionId' && call.confirmation === expected.get(call.sessionId)))
 
 // --- outcomes reach the Toast seat -------------------------------------------
 
@@ -208,24 +234,24 @@ held.shift()()
 await new Promise((resolve) => setTimeout(resolve, 0))
 check('a clean purge raises no Toast', render(toastSlot.component, toastProps) === null)
 
-answer = async () => ({ status: 409, data: { ok: false, reason: 'list-failed', message: 'disk unreadable' } })
+answer = async (body) => body.dryRun ? preview(body.sessionId) : ({ status: 409, data: { ok: false, reason: 'list-failed', message: 'disk unreadable' } })
 menu.resolve({ sessionId: 'C' })[0].run()
-tree = render(dialogSlot.component, dialogProps)
+tree = await settlePreview()
 find(tree, 'Button', 'Delete permanently').props.onClick()
 await new Promise((resolve) => setTimeout(resolve, 0))
 const failure = render(toastSlot.component, toastProps)
 check('a refused purge raises a Toast', failure !== null && failure.type === 'Toast')
-check('the Toast names the reason', failure.props.text === 'Delete failed: disk unreadable')
+check('an unknown failure uses a local message rather than raw diagnostics', failure.props.text === t('dialog.failed'))
 
 // A target that vanished between the dry run and the confirm is a success, not
 // a failure: someone else already removed it.
 answer = async (body) =>
   body.dryRun === true
-    ? { status: 200, data: { ok: true, dryRun: true, subagents: 0 } }
+    ? preview(body.sessionId)
     : { status: 409, data: { ok: false, reason: 'not-found' } }
 toastProps.notice.dismiss()
 menu.resolve({ sessionId: 'Gone' })[0].run()
-tree = render(dialogSlot.component, dialogProps)
+tree = await settlePreview()
 find(tree, 'Button', 'Delete permanently').props.onClick()
 await new Promise((resolve) => setTimeout(resolve, 0))
 check('an already-gone session raises no Toast', render(toastSlot.component, toastProps) === null)
@@ -235,12 +261,12 @@ check('dismissing clears the Toast', render(toastSlot.component, toastProps) ===
 
 answer = async (body) =>
   body.dryRun === true
-    ? { status: 200, data: { ok: true, dryRun: true, subagents: 3 } }
+    ? preview(body.sessionId, 3)
     // A leftover target was NOT removed: the Host reports it in `leftover` only.
     : { status: 200, data: { ok: true, removed: [], leftover: [body.sessionId] } }
 localStorage.setItem('dsh.conversation.D', '{"draft":"kept"}')
 menu.resolve({ sessionId: 'D' })[0].run()
-tree = render(dialogSlot.component, dialogProps)
+tree = await settlePreview()
 find(tree, 'Button', 'Delete permanently').props.onClick()
 await new Promise((resolve) => setTimeout(resolve, 0))
 const leftover = render(toastSlot.component, toastProps)
@@ -261,10 +287,10 @@ localStorage.setItem('dsh.conversation.other', '{"draft":"look at H please"}')
 localStorage.setItem('notes', 'H')
 answer = async (body) =>
   body.dryRun === true
-    ? { status: 200, data: { ok: true, dryRun: true, subagents: 0 } }
+    ? preview(body.sessionId)
     : { status: 200, data: { ok: true, removed: [body.sessionId], leftover: [] } }
 menu.resolve({ sessionId: 'H' })[0].run()
-tree = render(dialogSlot.component, dialogProps)
+tree = await settlePreview()
 find(tree, 'Button', 'Delete permanently').props.onClick()
 await new Promise((resolve) => setTimeout(resolve, 0))
 check('the removed session loses its own draft', localStorage.getItem('dsh.conversation.H') === null)
@@ -276,7 +302,7 @@ check('a non-session key is never inspected', localStorage.getItem('notes') === 
 
 answer = async (body) =>
   body.dryRun === true
-    ? { status: 200, data: { ok: true, dryRun: true, subagents: 3 } }
+    ? preview(body.sessionId, 3)
     : { status: 200, data: { ok: true, removed: [body.sessionId], leftover: [] } }
 menu.resolve({ sessionId: 'E' })[0].run()
 tree = render(dialogSlot.component, dialogProps)
@@ -286,6 +312,114 @@ await new Promise((resolve) => setTimeout(resolve, 0))
 tree = render(dialogSlot.component, dialogProps)
 check('the dialog reports the branched session count it will remove',
   String(tree.props.description).includes('3 sessions branched from it'))
+
+// A late or cached callback cannot turn an old preview into approval for a new opening.
+const previous = action(tree)
+const beforeSwitch = liveCalls().length
+open('E')
+previous.props.onClick()
+check('reopening even the same id invalidates its previous button', liveCalls().length === beforeSwitch && dialogProps.store.get()?.sessionId === 'E')
+let releaseOld
+answer = (body) => body.sessionId === 'E' ? new Promise(resolve => { releaseOld = resolve }) : preview(body.sessionId, 1)
+check('the reopened target has no inherited preview', action(dialog()).props.disabled)
+open('F')
+tree = await settlePreview()
+releaseOld(preview('E', 17))
+await tick()
+tree = dialog()
+check('switching targets discards the late response', tree.props.description === t('dialog.bodyTree', { n: 1 }))
+const cancelled = action(tree)
+find(tree, 'Button', t('dialog.cancel')).props.onClick()
+cancelled.props.onClick()
+check('a cancelled preview sends nothing', dialogProps.store.get() === null && liveCalls().length === beforeSwitch)
+
+for (const lang of ['en', 'zh']) {
+  locale = lang
+  const count = liveCalls().length
+  for (const [label, reply] of [
+    ['missing token', { ok: true, dryRun: true, subagents: 1 }],
+    ['invalid count', { ok: true, dryRun: true, confirmation: 'abc' }],
+    ['not a preview', { ok: true, subagents: 0, confirmation: 'abc' }],
+    ['refused preview', { ok: false, reason: 'forbidden' }],
+  ]) {
+    answer = () => ({ status: reply.ok ? 200 : 403, data: reply })
+    open('Invalid')
+    tree = await settlePreview()
+    const expectedText = t(reply.ok ? 'dialog.previewInvalid' : 'dialog.forbidden')
+    check(`${lang} ${label}: fail closed with a status`, action(tree).props.disabled && tree.props.description === expectedText)
+    action(tree).props.onClick()
+  }
+  check(`${lang} unsuccessful previews never submit`, liveCalls().length === count)
+  for (const reason of ['invalid-confirmation', 'changed-tree']) {
+    answer = body => body.dryRun ? preview(body.sessionId, 3) : { status: 409, data: { ok: false, reason } }
+    localStorage.setItem('dsh.conversation.Invalid', 'keep')
+    open('Invalid')
+    tree = await settlePreview()
+    check(`${lang} untitled target uses its own id`, tree.props.title === (lang === 'zh'
+      ? '永久删除“Invalid”？' : 'Permanently delete “Invalid”?'))
+    check(`${lang} current branch count`, tree.props.description === (lang === 'zh'
+      ? '会话和它下面的 3 个分支会话（子代理与侧边对话）都会被删除，此操作不可撤销。'
+      : 'This removes the conversation and the 3 sessions branched from it (subagents and side conversations). It cannot be undone.'))
+    action(tree).props.onClick()
+    await tick()
+    check(`${lang} ${reason}: request a new preview without exposing a reason code`, toastProps.notice.get()?.text === (lang === 'zh'
+      ? '原来的删除预览已失效。请重新打开“删除会话”，核对当前分支。'
+      : 'The deletion preview is no longer valid. Open Delete session again to review the current branches.'))
+    check(`${lang} ${reason}: draft retained`, localStorage.getItem('dsh.conversation.Invalid') === 'keep')
+  }
+
+  const expectedHints = [
+    ['unsupported-storage', 'dialog.unsupported', /local session store/, /本地会话库/],
+    ['busy', 'dialog.busy', /Wait for current operations/, /等待当前操作/],
+    ['forbidden', 'dialog.forbidden', /authorized DSH window/, /获授权的 DSH 窗口/],
+    ['subagent-owned', 'dialog.owned', /parent session/, /不能单独删除/],
+    ['unsafe-inventory', 'dialog.unsafe', /Check the session logs/, /先检查会话日志/],
+    ['invalid-leftovers', 'dialog.unsafe', /pending deletions/, /待删除记录/],
+    ['invalid-tree', 'dialog.unsafe', /Check the session logs/, /先检查会话日志/],
+  ]
+  for (const [reason, key, english, chinese] of expectedHints) {
+    const denied = { status: 409, data: { ok: false, reason, message: 'internal details' } }
+    answer = () => denied
+    open('Rejected')
+    tree = await settlePreview()
+    const hint = t(key)
+    check(`${lang} ${reason}: disabled preview gives specific next step`, action(tree).props.disabled && tree.props.description === hint
+      && (lang === 'en' ? english : chinese).test(hint))
+
+    answer = body => body.dryRun ? preview(body.sessionId) : denied
+    open('Rejected')
+    tree = await settlePreview()
+    action(tree).props.onClick()
+    await tick()
+    check(`${lang} ${reason}: same instruction on refused confirmation`, toastProps.notice.get()?.text === hint)
+  }
+
+  answer = () => ({ status: 401, data: {} })
+  open('NoAccess')
+  tree = await settlePreview()
+  check(`${lang} 401 without JSON reason identifies the permission issue`, action(tree).props.disabled && tree.props.description === t('dialog.forbidden'))
+  answer = () => ({ status: 409, data: { ok: false, reason: 'not-found' } })
+  open('Vanished')
+  tree = await settlePreview()
+  check(`${lang} a missing target at preview asks to refresh`, action(tree).props.disabled && tree.props.description === t('dialog.missing'))
+
+  for (const response of [
+    () => ({ status: 500, data: { ok: false, reason: 'new-reason', message: 'internal details' } }),
+    () => { throw Error('network details') },
+  ]) {
+    answer = response
+    open('Unknown')
+    tree = await settlePreview()
+    check(`${lang} unknown preview result does not claim a deletion`, action(tree).props.disabled && tree.props.description === t('dialog.previewInvalid'))
+    answer = body => body.dryRun ? preview(body.sessionId) : response()
+    open('Unknown')
+    tree = await settlePreview()
+    action(tree).props.onClick()
+    await tick()
+    check(`${lang} unknown commit result names neither raw error nor success`, toastProps.notice.get()?.text === t('dialog.failed')
+      && (lang === 'en' ? /Check the session list/ : /请先查看会话列表/).test(toastProps.notice.get()?.text))
+  }
+}
 
 console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed === 0 ? 0 : 1)

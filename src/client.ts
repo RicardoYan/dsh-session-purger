@@ -34,6 +34,14 @@ type DictKey =
   | 'dialog.body'
   | 'dialog.bodyTree'
   | 'dialog.checking'
+  | 'dialog.previewInvalid'
+  | 'dialog.previewChanged'
+  | 'dialog.unsupported'
+  | 'dialog.forbidden'
+  | 'dialog.busy'
+  | 'dialog.owned'
+  | 'dialog.unsafe'
+  | 'dialog.missing'
   | 'dialog.cancel'
   | 'dialog.action'
   | 'dialog.leftover'
@@ -59,25 +67,41 @@ declare global {
 
 const en: Record<DictKey, string> = {
   'menu.delete': 'Delete session',
-  'dialog.title': 'Delete this session permanently?',
+  'dialog.title': 'Permanently delete “{name}”?',
   'dialog.body': 'This removes the conversation and its stored log. It cannot be undone.',
   'dialog.bodyTree': 'This removes the conversation and the {n} sessions branched from it (subagents and side conversations). It cannot be undone.',
   'dialog.checking': 'Checking for branched sessions…',
+  'dialog.previewInvalid': 'Could not verify which sessions to delete. Close this dialog and try again.',
+  'dialog.previewChanged': 'The deletion preview is no longer valid. Open Delete session again to review the current branches.',
+  'dialog.unsupported': 'Deletion is unavailable for this storage setup. Check that the profile uses the default local session store.',
+  'dialog.forbidden': 'This connection cannot delete sessions. Open the session in an authorized DSH window.',
+  'dialog.busy': 'The host is busy. Wait for current operations to finish, then open Delete session again.',
+  'dialog.owned': 'This subagent still belongs to a parent session. To delete the whole branch, review the deletion from its parent.',
+  'dialog.unsafe': 'DSH could not verify the session data. Check the session logs and pending deletions before trying again.',
+  'dialog.missing': 'This session is no longer available. Refresh the session list.',
   'dialog.cancel': 'Cancel',
   'dialog.action': 'Delete permanently',
   'dialog.leftover': 'Some sessions are still pending deletion. DSH will retry on the next start.',
-  'dialog.failed': 'Delete failed: {reason}',
+  'dialog.failed': 'The deletion result could not be confirmed. Check the session list before trying again.',
 }
 const zh: Record<DictKey, string> = {
   'menu.delete': '删除会话',
-  'dialog.title': '永久删除这个会话？',
+  'dialog.title': '永久删除“{name}”？',
   'dialog.body': '会话和它的日志都会被删除，此操作不可撤销。',
   'dialog.bodyTree': '会话和它下面的 {n} 个分支会话（子代理与侧边对话）都会被删除，此操作不可撤销。',
   'dialog.checking': '正在检查分支会话…',
+  'dialog.previewInvalid': '无法核实要删除的会话。请关闭弹窗后重试。',
+  'dialog.previewChanged': '原来的删除预览已失效。请重新打开“删除会话”，核对当前分支。',
+  'dialog.unsupported': '当前存储配置不支持删除。请确认使用的是默认的本地会话库。',
+  'dialog.forbidden': '当前连接没有删除权限。请在获授权的 DSH 窗口中打开会话。',
+  'dialog.busy': '宿主正忙。请等待当前操作结束，再重新打开“删除会话”。',
+  'dialog.owned': '这个子代理仍有父会话，不能单独删除。如要删除整条分支，请从父会话核对删除范围。',
+  'dialog.unsafe': '无法核实会话数据。请先检查会话日志和待删除记录，再决定是否重试。',
+  'dialog.missing': '这个会话已不存在。请刷新会话列表。',
   'dialog.cancel': '取消',
   'dialog.action': '永久删除',
   'dialog.leftover': '部分会话尚未删完，DSH 下次启动时会重试。',
-  'dialog.failed': '删除失败：{reason}',
+  'dialog.failed': '无法确认删除结果。请先查看会话列表，再决定是否重试。',
 }
 
 // DSH 0.2.2 ships eight UI languages. `ctx.locale.register` takes a dictionary
@@ -85,89 +109,149 @@ const zh: Record<DictKey, string> = {
 // gains later simply falls back to the built-in English dictionary.
 const de: Record<DictKey, string> = {
   'menu.delete': 'Sitzung löschen',
-  'dialog.title': 'Diese Sitzung endgültig löschen?',
+  'dialog.title': '„{name}“ endgültig löschen?',
   'dialog.body': 'Der Verlauf und sein Protokoll werden entfernt. Das lässt sich nicht rückgängig machen.',
   'dialog.bodyTree':
     'Der Verlauf und die {n} davon abzweigenden Sitzungen (Subagenten und Seitengespräche) werden entfernt. Das lässt sich nicht rückgängig machen.',
   'dialog.checking': 'Abzweigende Sitzungen werden geprüft…',
+  'dialog.previewInvalid': 'Die zu löschenden Sitzungen konnten nicht überprüft werden. Schließe diesen Dialog und versuche es erneut.',
+  'dialog.previewChanged': 'Die Löschvorschau ist nicht mehr gültig. Öffne „Sitzung löschen“ erneut, um die aktuellen Abzweigungen zu prüfen.',
+  'dialog.unsupported': 'Diese Speicherkonfiguration unterstützt das Löschen nicht. Prüfe, ob das Profil den lokalen Standard-Sitzungsspeicher verwendet.',
+  'dialog.forbidden': 'Diese Verbindung darf keine Sitzungen löschen. Öffne die Sitzung in einem autorisierten DSH-Fenster.',
+  'dialog.busy': 'Der Host ist beschäftigt. Warte, bis laufende Vorgänge beendet sind, und öffne „Sitzung löschen“ erneut.',
+  'dialog.owned': 'Dieser Unteragent gehört noch zu einer übergeordneten Sitzung. Prüfe dort den Löschumfang, wenn du den ganzen Zweig löschen möchtest.',
+  'dialog.unsafe': 'DSH konnte die Sitzungsdaten nicht prüfen. Prüfe vor einem weiteren Versuch die Sitzungsprotokolle und ausstehenden Löschungen.',
+  'dialog.missing': 'Diese Sitzung ist nicht mehr verfügbar. Aktualisiere die Sitzungsliste.',
   'dialog.cancel': 'Abbrechen',
   'dialog.action': 'Endgültig löschen',
-  'dialog.leftover': 'Gelöscht. Noch verwendete Dateien werden beim nächsten Start von DSH entfernt.',
-  'dialog.failed': 'Löschen fehlgeschlagen: {reason}',
+  'dialog.leftover': 'Einige Sitzungen warten noch auf die Löschung. DSH versucht es beim nächsten Start erneut.',
+  'dialog.failed': 'Das Ergebnis konnte nicht bestätigt werden. Prüfe vor einem weiteren Versuch die Sitzungsliste.',
 }
 const es: Record<DictKey, string> = {
   'menu.delete': 'Eliminar sesión',
-  'dialog.title': '¿Eliminar esta sesión de forma permanente?',
+  'dialog.title': '¿Eliminar «{name}» de forma permanente?',
   'dialog.body': 'Se eliminarán la conversación y su registro. Esta acción no se puede deshacer.',
   'dialog.bodyTree':
     'Se eliminarán la conversación y las {n} sesiones derivadas de ella (subagentes y conversaciones laterales). Esta acción no se puede deshacer.',
   'dialog.checking': 'Comprobando sesiones derivadas…',
+  'dialog.previewInvalid': 'No se pudo verificar qué sesiones eliminar. Cierra este diálogo e inténtalo de nuevo.',
+  'dialog.previewChanged': 'La vista previa ya no es válida. Vuelve a abrir «Eliminar sesión» para revisar las ramas actuales.',
+  'dialog.unsupported': 'Esta configuración de almacenamiento no permite eliminar sesiones. Comprueba que el perfil use el almacén local predeterminado.',
+  'dialog.forbidden': 'Esta conexión no tiene permiso para eliminar sesiones. Abre la sesión en una ventana autorizada de DSH.',
+  'dialog.busy': 'El servidor está ocupado. Espera a que terminen las operaciones actuales y vuelve a abrir «Eliminar sesión».',
+  'dialog.owned': 'Este subagente aún tiene una sesión principal. Si quieres eliminar toda la rama, revisa la eliminación desde esa sesión.',
+  'dialog.unsafe': 'DSH no pudo verificar los datos de la sesión. Revisa los registros y las eliminaciones pendientes antes de volver a intentarlo.',
+  'dialog.missing': 'Esta sesión ya no está disponible. Actualiza la lista de sesiones.',
   'dialog.cancel': 'Cancelar',
   'dialog.action': 'Eliminar permanentemente',
-  'dialog.leftover': 'Eliminado. Los archivos aún en uso se borrarán la próxima vez que se inicie DSH.',
-  'dialog.failed': 'Error al eliminar: {reason}',
+  'dialog.leftover': 'Quedan sesiones pendientes de eliminación. DSH volverá a intentarlo en el próximo inicio.',
+  'dialog.failed': 'No se pudo confirmar el resultado. Revisa la lista de sesiones antes de volver a intentarlo.',
 }
 const fr: Record<DictKey, string> = {
   'menu.delete': 'Supprimer la session',
-  'dialog.title': 'Supprimer définitivement cette session ?',
+  'dialog.title': 'Supprimer définitivement « {name} » ?',
   'dialog.body': 'La conversation et son journal seront supprimés. Cette action est irréversible.',
   'dialog.bodyTree':
     'La conversation et les {n} sessions qui en dérivent (sous-agents et conversations latérales) seront supprimées. Cette action est irréversible.',
   'dialog.checking': 'Recherche des sessions dérivées…',
+  'dialog.previewInvalid': 'Impossible de vérifier les sessions à supprimer. Fermez cette boîte de dialogue et réessayez.',
+  'dialog.previewChanged': 'L’aperçu de suppression n’est plus valide. Rouvrez « Supprimer la session » pour vérifier les branches actuelles.',
+  'dialog.unsupported': 'Cette configuration du stockage ne permet pas la suppression. Vérifiez que le profil utilise le stockage local par défaut.',
+  'dialog.forbidden': 'Cette connexion ne peut pas supprimer de sessions. Ouvrez la session dans une fenêtre DSH autorisée.',
+  'dialog.busy': 'L’hôte est occupé. Attendez la fin des opérations en cours, puis rouvrez « Supprimer la session ».',
+  'dialog.owned': 'Ce sous-agent appartient toujours à une session parente. Pour supprimer toute la branche, vérifiez la suppression depuis cette session.',
+  'dialog.unsafe': 'DSH n’a pas pu vérifier les données de session. Examinez les journaux et les suppressions en attente avant de réessayer.',
+  'dialog.missing': 'Cette session n’est plus disponible. Actualisez la liste des sessions.',
   'dialog.cancel': 'Annuler',
   'dialog.action': 'Supprimer définitivement',
-  'dialog.leftover': 'Supprimé. Les fichiers encore utilisés seront effacés au prochain démarrage de DSH.',
-  'dialog.failed': 'Échec de la suppression : {reason}',
+  'dialog.leftover': 'Certaines sessions restent à supprimer. DSH réessaiera au prochain démarrage.',
+  'dialog.failed': 'Le résultat de la suppression n’a pas pu être confirmé. Vérifiez la liste des sessions avant de réessayer.',
 }
 const ja: Record<DictKey, string> = {
   'menu.delete': 'セッションを削除',
-  'dialog.title': 'このセッションを完全に削除しますか？',
+  'dialog.title': '「{name}」を完全に削除しますか？',
   'dialog.body': '会話とそのログが削除されます。この操作は取り消せません。',
   'dialog.bodyTree': '会話と、そこから分岐した {n} 個のセッション（サブエージェントとサイド会話）が削除されます。この操作は取り消せません。',
   'dialog.checking': '分岐セッションを確認しています…',
+  'dialog.previewInvalid': '削除対象のセッションを確認できませんでした。この画面を閉じてやり直してください。',
+  'dialog.previewChanged': '削除のプレビューが無効になりました。「セッションを削除」を開き直して、現在の分岐を確認してください。',
+  'dialog.unsupported': '現在の保存設定では削除できません。既定のローカルセッションストアを使用しているか確認してください。',
+  'dialog.forbidden': 'この接続には削除権限がありません。許可された DSH ウィンドウでセッションを開いてください。',
+  'dialog.busy': 'ホストは処理中です。現在の処理が終わってから「セッションを削除」を開き直してください。',
+  'dialog.owned': 'このサブエージェントには親セッションがあるため、単独では削除できません。分岐全体を削除する場合は、親セッションから対象を確認してください。',
+  'dialog.unsafe': 'セッションデータを検証できませんでした。再試行する前にセッションのログと削除待ちの記録を確認してください。',
+  'dialog.missing': 'このセッションはすでにありません。セッション一覧を更新してください。',
   'dialog.cancel': 'キャンセル',
   'dialog.action': '完全に削除',
-  'dialog.leftover': '削除しました。使用中のファイルは次回 DSH の起動時に削除されます。',
-  'dialog.failed': '削除に失敗しました：{reason}',
+  'dialog.leftover': '一部のセッションはまだ削除されていません。DSH の次回起動時に再試行します。',
+  'dialog.failed': '削除結果を確認できませんでした。再試行する前にセッション一覧を確認してください。',
 }
 const pt: Record<DictKey, string> = {
   'menu.delete': 'Excluir sessão',
-  'dialog.title': 'Excluir esta sessão permanentemente?',
+  'dialog.title': 'Excluir «{name}» permanentemente?',
   'dialog.body': 'A conversa e o registro serão removidos. Esta ação não pode ser desfeita.',
   'dialog.bodyTree':
     'A conversa e as {n} sessões dela derivadas (subagentes e conversas laterais) serão removidas. Esta ação não pode ser desfeita.',
   'dialog.checking': 'Verificando sessões derivadas…',
+  'dialog.previewInvalid': 'Não foi possível verificar quais sessões excluir. Feche esta janela e tente novamente.',
+  'dialog.previewChanged': 'A prévia da exclusão não é mais válida. Abra «Excluir sessão» novamente para verificar as ramificações atuais.',
+  'dialog.unsupported': 'Esta configuração de armazenamento não permite exclusões. Verifique se o perfil usa o armazenamento local padrão de sessões.',
+  'dialog.forbidden': 'Esta conexão não tem permissão para excluir sessões. Abra a sessão em uma janela autorizada do DSH.',
+  'dialog.busy': 'O host está ocupado. Aguarde o término das operações atuais e abra «Excluir sessão» novamente.',
+  'dialog.owned': 'Este subagente ainda pertence a uma sessão principal. Para excluir toda a ramificação, confira a exclusão a partir dessa sessão.',
+  'dialog.unsafe': 'O DSH não pôde verificar os dados da sessão. Confira os registros e as exclusões pendentes antes de tentar novamente.',
+  'dialog.missing': 'Esta sessão não está mais disponível. Atualize a lista de sessões.',
   'dialog.cancel': 'Cancelar',
   'dialog.action': 'Excluir permanentemente',
-  'dialog.leftover': 'Excluído. Os arquivos ainda em uso serão removidos na próxima vez que o DSH iniciar.',
-  'dialog.failed': 'Falha ao excluir: {reason}',
+  'dialog.leftover': 'Algumas sessões ainda aguardam exclusão. O DSH tentará novamente na próxima inicialização.',
+  'dialog.failed': 'Não foi possível confirmar o resultado da exclusão. Confira a lista de sessões antes de tentar novamente.',
 }
 const ru: Record<DictKey, string> = {
   'menu.delete': 'Удалить сеанс',
-  'dialog.title': 'Удалить этот сеанс безвозвратно?',
+  'dialog.title': 'Удалить сеанс «{name}» безвозвратно?',
   'dialog.body': 'Разговор и его журнал будут удалены. Это действие нельзя отменить.',
   'dialog.bodyTree':
     'Разговор и {n} ответвлённых от него сеансов (субагенты и боковые беседы) будут удалены. Это действие нельзя отменить.',
   'dialog.checking': 'Проверяем ответвлённые сеансы…',
+  'dialog.previewInvalid': 'Не удалось проверить, какие сеансы будут удалены. Закройте это окно и повторите попытку.',
+  'dialog.previewChanged': 'Предпросмотр удаления больше не действителен. Снова выберите «Удалить сеанс» и проверьте текущие ответвления.',
+  'dialog.unsupported': 'Эта конфигурация хранилища не поддерживает удаление. Убедитесь, что профиль использует стандартное локальное хранилище сеансов.',
+  'dialog.forbidden': 'Это подключение не позволяет удалять сеансы. Откройте сеанс в авторизованном окне DSH.',
+  'dialog.busy': 'Сервер занят. Дождитесь окончания текущих операций и снова выберите «Удалить сеанс».',
+  'dialog.owned': 'У этого субагента ещё есть родительский сеанс. Чтобы удалить всю ветвь, проверьте состав удаления в родительском сеансе.',
+  'dialog.unsafe': 'Не удалось проверить данные сеанса. Перед новой попыткой проверьте журналы сеансов и ожидающие удаления записи.',
+  'dialog.missing': 'Этот сеанс больше недоступен. Обновите список сеансов.',
   'dialog.cancel': 'Отмена',
   'dialog.action': 'Удалить безвозвратно',
-  'dialog.leftover': 'Удалено. Файлы, которые ещё используются, будут удалены при следующем запуске DSH.',
-  'dialog.failed': 'Не удалось удалить: {reason}',
+  'dialog.leftover': 'Некоторые сеансы ещё ожидают удаления. DSH повторит попытку при следующем запуске.',
+  'dialog.failed': 'Результат удаления не подтверждён. Перед новой попыткой проверьте список сеансов.',
 }
+
+type PurgeBody = { sessionId: string; dryRun: true } | { sessionId: string; confirmation: string }
 
 /** The slice of the Host's answer this row reads. */
-interface PurgeBody {
-  sessionId: string
-  dryRun?: boolean
-}
-
 interface PurgeAnswer {
   ok?: boolean
+  dryRun?: boolean
+  confirmation?: string
   reason?: string
-  message?: string
   subagents?: number
   removed?: string[]
   leftover?: string[]
+}
+
+function failureKey(reason: string | undefined, status: number, preview: boolean): DictKey {
+  if (status === 401 || status === 403) return 'dialog.forbidden'
+  switch (reason) {
+    case 'forbidden': return 'dialog.forbidden'
+    case 'busy': return 'dialog.busy'
+    case 'unsupported-storage': return 'dialog.unsupported'
+    case 'subagent-owned': return 'dialog.owned'
+    case 'invalid-tree': case 'invalid-leftovers': case 'unsafe-inventory': return 'dialog.unsafe'
+    case 'not-found': return 'dialog.missing'
+    case 'changed-tree': case 'invalid-confirmation': case 'invalid-id': return 'dialog.previewChanged'
+    default: return preview ? 'dialog.previewInvalid' : 'dialog.failed'
+  }
 }
 
 window.__ModuleLoader__.load({
@@ -212,7 +296,10 @@ window.__ModuleLoader__.load({
      * per opening. Confirming closes the dialog and hands the work to the
      * queue, so there is no in-dialog "deleting" stage.
      */
-    type Stage = { step: 'checking' } | { step: 'idle' } | { step: 'notice'; text: string }
+    type Preview = { target: NonNullable<Pending> } & (
+      | { ready: true; count: number; confirmation: string }
+      | { ready: false; message: DictKey }
+    )
 
     /**
      * The pending target is shared by the menu entry (which only sets it) and
@@ -331,56 +418,53 @@ window.__ModuleLoader__.load({
     function DeleteSessionDialog({ sessions, store, queue, notice, t }: DialogProps) {
       const { Modal, Button } = primitives
       const target = React.useSyncExternalStore(store.subscribe, store.get, store.get)
-      const [stage, setStage] = useState<Stage>({ step: 'checking' })
-      const [count, setCount] = useState(0)
+      const [result, setResult] = useState<Preview | null>(null)
+      // Compare the opening itself, not the id: reopening the same row needs a fresh preview.
+      const preview = result?.target === target ? result : null
 
       // A new target starts a fresh check; closing resets so a reopen re-checks.
       useEffect(() => {
-        if (target === null) return undefined
+        if (target === null) {
+          setResult(null)
+          return undefined
+        }
         let live = true
-        setStage({ step: 'checking' })
         void (async () => {
           try {
             const { ok, data, status } = await purge({ sessionId: target.sessionId, dryRun: true })
             if (!live) return
-            if (!ok) {
-              setStage({ step: 'notice', text: t('dialog.failed', { reason: data.message ?? data.reason ?? String(status) }) })
+            const { subagents: count, confirmation } = data
+            if (!ok || data.dryRun !== true || typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0
+              || typeof confirmation !== 'string' || !confirmation.trim()) {
+              setResult({ target, ready: false, message: ok ? 'dialog.previewInvalid' : failureKey(data.reason, status, true) })
               return
             }
-            setStage({ step: 'idle' })
-            setCount(data.subagents ?? 0)
-          } catch (error) {
-            if (!live) return
-            setStage({
-              step: 'notice',
-              text: t('dialog.failed', {
-                reason: String((error as { message?: unknown } | undefined)?.message ?? error),
-              }),
-            })
+            setResult({ target, ready: true, count, confirmation })
+          } catch {
+            if (live) setResult({ target, ready: false, message: 'dialog.previewInvalid' })
           }
         })()
         return () => {
           live = false
         }
-      }, [target, t])
+      }, [target])
 
       if (target === null) return null
 
       const close = (): void => {
-        store.set(null)
+        if (store.get() === target) store.set(null)
       }
 
-      // Close first, then let the queue report the outcome through the Toast
-      // seat: waiting here would freeze the dialog for the Host's settle delay
-      // plus up to four file-removal retries.
+      // Close first; the queue reports the outcome through the Toast seat.
       const confirm = (): void => {
+        if (!preview?.ready || store.get() !== target) return
         const sessionId = target.sessionId
         store.set(null)
         queue.push(async () => {
           try {
-            const { ok, data, status } = await purge({ sessionId })
+            const { ok, data, status } = await purge({ sessionId, confirmation: preview.confirmation })
             if (!ok && data.reason !== 'not-found') {
-              notice.show(t('dialog.failed', { reason: data.message ?? data.reason ?? String(status) }))
+              notice.show(t(failureKey(data.reason, status, false)))
               return
             }
             // Only the Host-confirmed removals: a leftover target still exists
@@ -392,30 +476,22 @@ window.__ModuleLoader__.load({
               /* the next list pull converges */
             }
             if ((data.leftover ?? []).length > 0) notice.show(t('dialog.leftover'))
-          } catch (error) {
-            notice.show(
-              t('dialog.failed', {
-                reason: String((error as { message?: unknown } | undefined)?.message ?? error),
-              }),
-            )
+          } catch {
+            notice.show(t('dialog.failed'))
           }
         })
       }
 
       const body =
-        stage.step === 'checking'
-          ? t('dialog.checking')
-          : stage.step === 'notice'
-            ? stage.text
-            : count > 0
-              ? t('dialog.bodyTree', { n: count })
-              : t('dialog.body')
+        preview === null ? t('dialog.checking')
+          : !preview.ready ? t(preview.message)
+            : preview.count > 0 ? t('dialog.bodyTree', { n: preview.count }) : t('dialog.body')
 
       return h(Modal, {
         open: true,
         onClose: close,
         closeLabel: t('dialog.cancel'),
-        title: t('dialog.title'),
+        title: t('dialog.title', { name: target.displayTitle || target.sessionId }),
         description: body,
         footer: h(
           React.Fragment,
@@ -423,7 +499,7 @@ window.__ModuleLoader__.load({
           h(Button, { variant: 'outline', onClick: close, children: t('dialog.cancel') }),
           h(Button, {
             variant: 'outline',
-            disabled: stage.step === 'checking' || stage.step === 'notice',
+            disabled: !preview?.ready,
             onClick: confirm,
             children: t('dialog.action'),
           }),
